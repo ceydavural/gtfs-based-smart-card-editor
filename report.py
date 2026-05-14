@@ -1,0 +1,900 @@
+"""
+report.py — GTFS Doğrulama Raporu Üretici (GENİŞLETİLMİŞ)
+
+İki çıktı biçimi:
+  1. HTML  — tarayıcıda açılabilir, filtreli, interaktif rapor
+  2. JSON  — CI/CD ve programatik tüketim için
+"""
+
+from __future__ import annotations
+import html
+import json
+import os
+from collections import Counter
+from validator import ValidationReport
+from rules_engine import Issue, RuleGroup
+
+
+GROUP_LABELS = {
+    RuleGroup.STRUCTURE: "Yapı",
+    RuleGroup.RELATIONS: "İlişkiler",
+    RuleGroup.QUALITY:   "Veri Kalitesi",
+    RuleGroup.SMARTCARD: "Akıllı Kart",
+    RuleGroup.VALIDATOR: "Validatör",
+    RuleGroup.OCCUPANCY: "Doluluk",
+    RuleGroup.ALIGHTING: "İniş Tahmini",
+    RuleGroup.STATS:     "İstatistik",
+}
+
+GROUP_ICONS = {
+    RuleGroup.STRUCTURE: "⬡",
+    RuleGroup.RELATIONS: "⇌",
+    RuleGroup.QUALITY:   "◈",
+    RuleGroup.SMARTCARD: "◉",
+    RuleGroup.VALIDATOR: "📡",
+    RuleGroup.OCCUPANCY: "👥",
+    RuleGroup.ALIGHTING: "🚏",
+    RuleGroup.STATS:     "∑",
+}
+
+# Harita tanımları: (dosya adı, başlık, kısa açıklama, ikon, uzun açıklama)
+MAP_DEFINITIONS = [
+    (
+        "pressure_heatmap.html",
+        "Durak Yoğunluğu",
+        "Isı haritası",
+        "🌡️",
+        "Duraklarda gerçekleşen geçiş sayısını ısı haritası olarak gösterir. Kırmızı/sıcak bölgeler en çok kullanılan durakları, mavi/soğuk bölgeler ise az kullanılan durakları temsil eder. Ağ yükünü ve yoğunluk noktalarını tespit etmek için kullanılır."
+    ),
+    (
+        "anomaly_analysis_map.html",
+        "Anomali Analizi",
+        "Anormal duraklar",
+        "⚠️",
+        "Ortalamadan 2 standart sapma üzerinde geçiş sayısına sahip durakları işaretler. Bu duraklar beklenmedik derecede yoğun kullanım gösteren, incelenmesi gereken noktalardır. Veri kalitesi sorunlarını veya gerçek yoğunluk anormalliklerini ortaya koyar."
+    ),
+    (
+        "route_flow_map.html",
+        "Güzergah Akışı",
+        "Hat × durak yoğunluğu",
+        "🔀",
+        "Her hattın her durağındaki geçiş yoğunluğunu daire büyüklüğüyle gösterir. Büyük daireler o hat için o durağın ne kadar kritik olduğunu gösterir. Hat bazlı yük dağılımını ve kritik durakları analiz etmek için kullanılır."
+    ),
+    (
+        "transfer_analysis_map.html",
+        "Aktarma Analizi",
+        "Aktarma yoğunluğu",
+        "🔁",
+        "Durak bazlı aktarma yoğunluğunu görselleştirir. Büyük yeşil daireler çok sayıda seferin geçtiği aktarma düğümlerini gösterir. Ağdaki kritik aktarma noktalarını ve yolcu transferi yükünü analiz etmek için kullanılır."
+    ),
+    (
+        "network_stops_map.html",
+        "Ağ Durakları",
+        "Tüm durakların dağılımı",
+        "📍",
+        "GTFS feed'indeki tüm durakları harita üzerinde gösterir. Coğrafi kapsama alanını, durak dağılımını ve olası koordinat hatalarını (yanlış konumlandırılmış duraklar) tespit etmek için kullanılır."
+    ),
+    (
+        "route_lines_map.html",
+        "Güzergah Hatları",
+        "Shape bazlı çizgiler",
+        "🗺️",
+        "shapes.txt dosyasındaki geometri verilerini kullanarak hat güzergahlarını çizer. Güzergah geometrisinin doğruluğunu, hizmet alanını ve hatların coğrafi dağılımını görsel olarak doğrulamak için kullanılır."
+    ),
+    (
+        "gidis_donus_map.html",
+        "Gidiş-Dönüş",
+        "Hat seçimli yön haritası",
+        "↔️",
+        "Seçilen hat için gidiş (mavi) ve dönüş (kırmızı) yönündeki durakları ayrı renklerle gösterir. Sağ panelde sefer sayıları, yön dengesi, ilk/son kalkış saatleri ve akıllı kart verisi (varsa) yer alır. Yön dengesizliklerini tespit etmek için kullanılır."
+    ),
+    (
+        "sefer_kart_grafik.html",
+        "Sefer Bazlı Kart",
+        "Kalkış saati × kart sayısı",
+        "📊",
+        "Her sefer için kalkış saatine göre benzersiz akıllı kart basım sayısını bar grafik olarak gösterir. Yolcu yükünün saate göre dağılımını, yoğun sefer saatlerini ve düşük doluluklu seferleri tespit etmek için kullanılır."
+    ),
+    (
+        "gidis_donus_pie_chart.html",
+        "Gidiş-Dönüş Oranları",
+        "Pasta grafik",
+        "🥧",
+        "Seçilen hat için gidiş ve dönüş sefer sayılarını pasta grafik olarak gösterir. Yön oranlarındaki dengesizlikleri hızlıca görselleştirmek için kullanılır. Tek yönde sefer olan veya ciddi dengesizlik olan hatlar uyarıyla işaretlenir."
+    ),
+    (
+        "smartcard_match_report.html",
+        "SC ↔ GTFS Eşleşme",
+        "ID uyumluluk raporu",
+        "🔗",
+        "Akıllı kart verisindeki stop_id, route_id ve trip_id değerlerini GTFS feed'iyle karşılaştırır. Sadece GTFS'de olan, sadece akıllı kartta olan ve her ikisinde de eşleşen ID'leri üç sütunda listeler. Veri bütünlüğü sorunlarını tespit etmek için kullanılır."
+    ),
+    (
+        "route_analysis.html",
+        "Route Analysis",
+        "Hat bazlı işlem ve sefer özeti",
+        "📋",
+        "Her hat için toplam işlem/sefer, benzersiz kart, araç, durak, sefer, peak saat ve en yoğun durak/araç gibi özetleri gösterir. Hat performansını ve akıllı kart kullanım yoğunluğunu hızlı incelemek için kullanılır."
+    ),
+]
+
+# Akıllı kart anomali rule_id'leri
+SMARTCARD_ANOMALY_RULES = {
+    "ABNORMAL_DAILY_CARD_TAPS",
+    "RAPID_RETAP_SAME_STOP",
+    "MIDNIGHT_CARD_ACTIVITY",
+    "ABNORMAL_TRIP_CAPACITY",
+    "SMARTCARD_CARD_DOUBLE_TAP",
+    "SMARTCARD_TRIP_NOT_IN_GTFS",
+    "SMARTCARD_ROUTE_NOT_IN_GTFS",
+    "SMARTCARD_STOP_NOT_IN_GTFS",
+    "SMARTCARD_TRIP_ROUTE_MISMATCH",
+}
+
+PREVIEW_COUNT = 5  # her kategoride başlangıçta gösterilecek satır sayısı
+
+
+class ReportBuilder:
+    def __init__(self, report: ValidationReport, reports_dir: str = "reports"):
+        self.r = report
+        self.reports_dir = reports_dir
+
+    # ── JSON ─────────────────────────────────────────────────
+
+    def save_json(self, path: str = "gtfs_report.json"):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.r.to_dict(), f, ensure_ascii=False, indent=2)
+        print(f"JSON raporu: {os.path.abspath(path)}")
+
+    # ── HTML ─────────────────────────────────────────────────
+
+    def save_html(self, path: str = "gtfs_report.html"):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(self._build_html())
+        print(f"HTML raporu: {os.path.abspath(path)}")
+
+    # ─────────────────────────────────────────────────────────
+    # Yardımcı: satır oluştur
+    # ─────────────────────────────────────────────────────────
+    def _issue_row(self, issue: Issue, extra_class: str = "") -> str:
+        sev_cls   = issue.severity.lower()
+        badge_txt = {"ERROR": "❌ HATA", "WARNING": "⚠️ UYARI", "INFO": "ℹ️ BİLGİ"}.get(issue.severity, "")
+        grp_label = GROUP_LABELS.get(issue.group, issue.group.value)
+        row_info  = f"satır {issue.row}" if issue.row else "–"
+        col_info  = issue.column    or "–"
+        eid_info  = issue.entity_id or "–"
+        is_anomaly = "sc-anomaly-row" if issue.rule_id in SMARTCARD_ANOMALY_RULES else ""
+        return f"""
+        <tr class="{sev_cls}-row {is_anomaly} {extra_class}" data-group="{issue.group.value}" data-sev="{issue.severity.lower()}">
+            <td><span class="badge {sev_cls}">{badge_txt}</span></td>
+            <td><span class="grp-tag">{grp_label}</span></td>
+            <td class="mono">{issue.file}</td>
+            <td class="mono small">{issue.rule_id}</td>
+            <td class="center">{row_info}</td>
+            <td class="center">{col_info}</td>
+            <td class="center mono small">{eid_info}</td>
+            <td class="msg-cell">{issue.message}</td>
+        </tr>"""
+
+    # ─────────────────────────────────────────────────────────
+    # Yardımcı: katlanabilir sorun bölümü
+    # ─────────────────────────────────────────────────────────
+    def _collapsible_section(self, title: str, issues: list[Issue], sev_key: str, color: str, icon: str) -> str:
+        if not issues:
+            return ""
+
+        total = len(issues)
+        preview = issues[:PREVIEW_COUNT]
+        rest    = issues[PREVIEW_COUNT:]
+        has_more = len(rest) > 0
+
+        preview_rows = "".join(self._issue_row(i) for i in preview)
+        rest_rows    = "".join(self._issue_row(i, "extra-row") for i in rest)
+
+        toggle_btn = ""
+        if has_more:
+            toggle_btn = f"""
+            <tr class="toggle-row" id="toggle-{sev_key}">
+                <td colspan="8">
+                    <button class="expand-btn" onclick="toggleSection('{sev_key}', {len(rest)}, this)">
+                        <span class="expand-arrow">▼</span>
+                        <span class="expand-text">{len(rest)} sonuç daha göster</span>
+                    </button>
+                </td>
+            </tr>"""
+
+        return f"""
+    <div class="issue-section" id="section-{sev_key}">
+        <div class="section-header" style="border-left: 4px solid {color}">
+            <span class="section-icon">{icon}</span>
+            <span class="section-title">{title}</span>
+            <span class="section-badge" style="background:{color}22; color:{color}; border:1px solid {color}44">{total}</span>
+        </div>
+        <table class="issue-table">
+            <thead>
+                <tr>
+                    <th>Seviye</th><th>Grup</th><th>Dosya</th><th>Kural ID</th>
+                    <th>Satır</th><th>Kolon</th><th>Entity ID</th><th>Mesaj</th>
+                </tr>
+            </thead>
+            <tbody id="tbody-{sev_key}">
+                {preview_rows}
+                {rest_rows}
+                {toggle_btn}
+            </tbody>
+        </table>
+    </div>"""
+
+    def _group_info_panels(self) -> str:
+        """Always-visible explanations for analysis groups that are easy to miss in filters."""
+        configs = [
+            (
+                RuleGroup.VALIDATOR,
+                "Validatör",
+                "Validator cihazları için risk, tekrar okutma, koordinat eksikliği, ücret alınan abonman ve işlem hacmi kontrolleri.",
+                "#f97316",
+            ),
+            (
+                RuleGroup.OCCUPANCY,
+                "Doluluk",
+                "Trip bazlı max_onboard, ridership, GTFS eşleşmesi ve sentetik/eşleşmeyen sefer oranı kontrolleri.",
+                "#22c55e",
+            ),
+            (
+                RuleGroup.ALIGHTING,
+                "İniş Tahmini",
+                "alighting_predictions.csv içindeki iniş durağı, iniş zamanı, tahmin kaynağı ve GTFS durak uyumu kontrolleri.",
+                "#79c0ff",
+            ),
+        ]
+
+        cards = []
+        by_group = self.r.by_group()
+        for group, title, desc, color in configs:
+            items = by_group.get(group, [])
+            if not items:
+                continue
+
+            sev_counts = Counter(i.severity for i in items)
+            rule_counts = Counter(i.rule_id for i in items)
+            top_rules = "".join(
+                f"<span class='info-pill'>{html.escape(rule)} <b>{count}</b></span>"
+                for rule, count in rule_counts.most_common(6)
+            )
+            sample_rows = "".join(
+                f"""
+                <li>
+                    <span class="mini-sev {i.severity.lower()}">{html.escape(i.severity)}</span>
+                    <span class="mono">{html.escape(i.rule_id)}</span>
+                    {f'<span class="mini-entity">{html.escape(str(i.entity_id))}</span>' if i.entity_id else ''}
+                    <div>{html.escape(i.message)}</div>
+                </li>"""
+                for i in items[:8]
+            )
+
+            cards.append(
+                f"""
+                <article class="analysis-card" style="border-left-color:{color}">
+                    <div class="analysis-head">
+                        <div>
+                            <h3>{GROUP_ICONS[group]} {title}</h3>
+                            <p>{desc}</p>
+                        </div>
+                        <button class="jump-btn" onclick="filterGroup('{group.value}', document.querySelector('[data-group=&quot;{group.value}&quot;]')); document.getElementById('section-errors').scrollIntoView({{behavior:'smooth',block:'start'}});">
+                            Tabloda göster
+                        </button>
+                    </div>
+                    <div class="analysis-metrics">
+                        <div><span>Toplam</span><b>{len(items)}</b></div>
+                        <div><span>Hata</span><b class="err">{sev_counts.get('ERROR', 0)}</b></div>
+                        <div><span>Uyarı</span><b class="warn">{sev_counts.get('WARNING', 0)}</b></div>
+                        <div><span>Bilgi</span><b class="info">{sev_counts.get('INFO', 0)}</b></div>
+                    </div>
+                    <div class="info-pill-row">{top_rules}</div>
+                    <ul class="analysis-list">{sample_rows}</ul>
+                </article>"""
+            )
+
+        if not cards:
+            return ""
+        return f"""
+        <h2>Analiz Bilgi Kutuları</h2>
+        <div class="analysis-grid">
+            {''.join(cards)}
+        </div>"""
+
+    # ─────────────────────────────────────────────────────────
+    # Yardımcı: harita kartı (iframe gömülü)
+    # ─────────────────────────────────────────────────────────
+    def _map_card(self, fname: str, title: str, short_desc: str, icon: str, long_desc: str, idx: int) -> str:
+        fpath  = os.path.join(self.reports_dir, fname)
+        exists = os.path.exists(fpath)
+
+        if not exists:
+            return f"""
+        <div class="map-card disabled">
+            <div class="map-card-header">
+                <span class="map-icon-lg">{icon}</span>
+                <div class="map-card-meta">
+                    <div class="map-card-title muted">{title}</div>
+                    <div class="map-card-desc">{short_desc}</div>
+                </div>
+                <span class="map-status-badge unavailable">Mevcut Değil</span>
+            </div>
+            <div class="map-unavailable-body">
+                <p>Bu harita için gerekli veriler feed'de bulunamadı.</p>
+            </div>
+        </div>"""
+
+        card_id = f"map-card-{idx}"
+        iframe_id = f"iframe-{idx}"
+
+        return f"""
+        <div class="map-card available" id="{card_id}">
+            <div class="map-card-header" onclick="toggleMapCard('{card_id}', '{iframe_id}', this)">
+                <span class="map-icon-lg">{icon}</span>
+                <div class="map-card-meta">
+                    <div class="map-card-title">{title}</div>
+                    <div class="map-card-desc">{short_desc}</div>
+                </div>
+                <div class="map-header-right">
+                    <a href="{self.reports_dir}/{fname}" target="_blank" class="map-ext-link"
+                       onclick="event.stopPropagation()" title="Yeni sekmede aç">↗</a>
+                    <span class="map-toggle-arrow">▼</span>
+                </div>
+            </div>
+            <div class="map-info-box" id="info-{idx}">
+                <div class="map-info-icon">ℹ</div>
+                <div class="map-info-text">{long_desc}</div>
+                <button class="map-info-close" onclick="document.getElementById('info-{idx}').style.display='none'">✕</button>
+            </div>
+            <div class="map-body" id="map-body-{card_id}" style="display:none">
+                <iframe
+                    id="{iframe_id}"
+                    src=""
+                    data-src="{self.reports_dir}/{fname}"
+                    class="map-iframe"
+                    loading="lazy"
+                    frameborder="0">
+                </iframe>
+            </div>
+        </div>"""
+
+    # ─────────────────────────────────────────────────────────
+    # Ana HTML oluşturucu
+    # ─────────────────────────────────────────────────────────
+    def _build_html(self) -> str:
+        r = self.r
+
+        # Sorunları türe göre ayır
+        errors   = [i for i in r.issues if i.severity == "ERROR"]
+        warnings = [i for i in r.issues if i.severity == "WARNING"]
+        infos    = [i for i in r.issues if i.severity == "INFO"]
+
+        sc_anomaly_count  = sum(1 for i in r.issues if i.group == RuleGroup.SMARTCARD and i.rule_id in SMARTCARD_ANOMALY_RULES)
+        sc_mismatch_count = sum(1 for i in r.issues if i.group == RuleGroup.SMARTCARD and "NOT_IN_GTFS" in i.rule_id)
+
+        # ── Özet kartlar ──────────────────────────────────────────
+        status_txt = "✅ GEÇERLİ" if r.is_valid() else "❌ GEÇERSİZ"
+        status_cls = "valid" if r.is_valid() else "invalid"
+
+        def stat_card(label, value, cls="", href=""):
+            link_open  = f'<a href="{href}" style="text-decoration:none;color:inherit">' if href else ""
+            link_close = "</a>" if href else ""
+            return f"""{link_open}<div class="card">
+                <div class="label">{label}</div>
+                <div class="value {cls}">{value}</div>
+            </div>{link_close}"""
+
+        cards = "".join([
+            stat_card("Durum",          status_txt,          status_cls),
+            stat_card("Toplam Sorun",   len(r.issues)),
+            stat_card("❌ Hata",        len(errors),         "err",  "#section-errors"),
+            stat_card("⚠️ Uyarı",       len(warnings),       "warn", "#section-warnings"),
+            stat_card("ℹ️ Bilgi",        len(infos),          "info", "#section-infos"),
+            stat_card("💳 SC Anomali",  sc_anomaly_count,    "sc-anomaly")  if sc_anomaly_count  else "",
+            stat_card("🔗 SC Uyuşmaz", sc_mismatch_count,   "sc-mismatch") if sc_mismatch_count else "",
+        ])
+
+        # ── Grup nav ──────────────────────────────────────────────
+        group_nav = ""
+        for grp in RuleGroup:
+            items = r.by_group().get(grp, [])
+            if not items: continue
+            e = sum(1 for i in items if i.severity == "ERROR")
+            w = sum(1 for i in items if i.severity == "WARNING")
+            badge = (f'<span class="badge err">{e}</span>' if e else
+                     f'<span class="badge warn">{w}</span>' if w else
+                     f'<span class="badge info">{len(items)}</span>')
+            group_nav += f"""
+            <button class="grp-btn" data-group="{grp.value}" onclick="filterGroup('{grp.value}',this)">
+                {GROUP_ICONS[grp]} {GROUP_LABELS[grp]} {badge}
+            </button>"""
+
+        # ── Dosya özeti tablosu ───────────────────────────────────
+        file_rows = ""
+        for fname in sorted(r.by_file()):
+            items = r.by_file()[fname]
+            e   = sum(1 for x in items if x.severity == "ERROR")
+            w   = sum(1 for x in items if x.severity == "WARNING")
+            inf = sum(1 for x in items if x.severity == "INFO")
+            file_rows += f"""
+            <tr>
+                <td class="mono">{fname}</td>
+                <td class="num">{f'<span class="badge err">{e}</span>'    if e   else '–'}</td>
+                <td class="num">{f'<span class="badge warn">{w}</span>'   if w   else '–'}</td>
+                <td class="num">{f'<span class="badge info">{inf}</span>' if inf else '–'}</td>
+            </tr>"""
+
+        # ── Bar chart ─────────────────────────────────────────────
+        rc: Counter = Counter(i.rule_id for i in r.issues)
+        max_c = rc.most_common(1)[0][1] if rc else 1
+        bar_rows = ""
+        for rule_id, count in rc.most_common(15):
+            pct     = round(count / max_c * 100)
+            sev     = next((x.severity for x in r.issues if x.rule_id == rule_id), "INFO")
+            bar_cls = sev.lower()
+            extra   = "background:#a855f7" if rule_id in SMARTCARD_ANOMALY_RULES else ""
+            bar_rows += f"""
+            <div class="bar-row">
+                <span class="bar-label">{rule_id}</span>
+                <div class="bar-track">
+                    <div class="bar-fill {bar_cls}" style="width:{pct}%;{extra}"></div>
+                </div>
+                <span class="bar-count">{count}</span>
+            </div>"""
+
+        # ── İstatistik kutuları ───────────────────────────────────
+        stat_boxes = ""
+        for issue in r.filter(severity="INFO", group=RuleGroup.STATS):
+            stat_boxes += f"""<div class="stat-box">
+                <span class="stat-rule">{issue.rule_id}</span>
+                <span class="stat-msg">{issue.message}</span>
+            </div>"""
+
+        analysis_info_boxes = self._group_info_panels()
+
+        # ── 3 katlanabilir sorun bölümü ───────────────────────────
+        errors_section   = self._collapsible_section("Hatalar",  errors,   "errors",   "#ff7b72", "❌")
+        warnings_section = self._collapsible_section("Uyarılar", warnings, "warnings", "#e3b341", "⚠️")
+        infos_section    = self._collapsible_section("Bilgiler", infos,    "infos",    "#79c0ff", "ℹ️")
+
+        # ── Harita kartları ───────────────────────────────────────
+        available_count = 0
+        map_cards_html  = ""
+        for idx, (fname, title, short_desc, icon, long_desc) in enumerate(MAP_DEFINITIONS):
+            fpath = os.path.join(self.reports_dir, fname)
+            if os.path.exists(fpath):
+                available_count += 1
+            map_cards_html += self._map_card(fname, title, short_desc, icon, long_desc, idx)
+
+        # ──────────────────────────────────────────────────────────
+        # HTML
+        # ──────────────────────────────────────────────────────────
+        return f"""<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GTFS Doğrulama Raporu</title>
+<style>
+:root{{
+  --bg:#0d1117;--surface:#161b22;--surface2:#21262d;--border:#30363d;
+  --text:#e6edf3;--muted:#8b949e;
+  --err:#ff7b72;--warn:#e3b341;--info:#79c0ff;--green:#56d364;
+  --purple:#a855f7;--orange:#f97316;
+  --err-bg:rgba(255,123,114,.12);--warn-bg:rgba(227,179,65,.1);
+  --info-bg:rgba(121,192,255,.1);--green-bg:rgba(86,211,100,.1);
+  --font:'Segoe UI',system-ui,sans-serif;
+  --mono:'Cascadia Code','Fira Code',monospace;
+}}
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{background:var(--bg);color:var(--text);font-family:var(--font);font-size:14px;line-height:1.6}}
+a{{color:var(--info);text-decoration:none}}
+
+/* ── Header ── */
+header{{background:var(--surface);border-bottom:1px solid var(--border);padding:18px 32px;
+        display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}}
+header h1{{font-size:20px;font-weight:700}}
+.header-btn{{background:var(--surface2);border:1px solid var(--border);color:var(--info);
+              border-radius:7px;padding:7px 14px;font-size:12px;cursor:pointer;
+              text-decoration:none;transition:background .15s;white-space:nowrap}}
+.header-btn:hover{{background:var(--border)}}
+
+.container{{max-width:1320px;margin:0 auto;padding:24px 32px}}
+
+/* ── Özet kartlar ── */
+.cards{{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:28px}}
+.card{{background:var(--surface);border:1px solid var(--border);border-radius:10px;
+       padding:14px 20px;flex:1;min-width:120px;cursor:default}}
+.card:hover{{background:var(--surface2)}}
+.card .label{{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.7px}}
+.card .value{{font-size:26px;font-weight:700;margin-top:3px}}
+.card .value.valid{{color:var(--green)}} .card .value.invalid{{color:var(--err)}}
+.card .value.err{{color:var(--err)}}     .card .value.warn{{color:var(--warn)}}
+.card .value.info{{color:var(--info)}}   .card .value.sc-anomaly{{color:var(--purple)}}
+.card .value.sc-mismatch{{color:var(--orange)}}
+
+/* ── Bölüm başlıkları ── */
+h2{{font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;
+    letter-spacing:1px;margin:28px 0 12px;display:flex;align-items:center;gap:10px}}
+
+/* ── Grup nav ── */
+.group-nav{{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px}}
+.grp-btn{{background:var(--surface2);border:1px solid var(--border);color:var(--text);
+           border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px;
+           display:flex;align-items:center;gap:6px;transition:all .15s}}
+.grp-btn:hover,.grp-btn.active{{background:var(--border)}}
+
+/* ── Tablo ── */
+table{{width:100%;border-collapse:collapse}}
+thead tr{{background:var(--surface2)}}
+th{{text-align:left;padding:8px 12px;font-size:11px;font-weight:600;color:var(--muted);
+    text-transform:uppercase;letter-spacing:.6px;border-bottom:1px solid var(--border)}}
+td{{padding:7px 12px;border-bottom:1px solid var(--border);vertical-align:top;font-size:13px}}
+tbody tr:hover{{background:var(--surface2)}}
+.mono{{font-family:var(--mono);font-size:12px}}
+.small{{font-size:11px}} .center{{text-align:center}} .num{{text-align:center}}
+.msg-cell{{max-width:320px;word-break:break-word;font-size:12px}}
+
+.error-row{{border-left:3px solid var(--err)}}
+.warning-row{{border-left:3px solid var(--warn)}}
+.info-row{{border-left:3px solid var(--info)}}
+.sc-anomaly-row{{border-left:3px solid var(--purple)!important;background:rgba(168,85,247,.08)!important}}
+
+.badge{{display:inline-block;padding:2px 7px;border-radius:4px;font-size:11px;font-weight:700;white-space:nowrap}}
+.badge.err{{background:var(--err-bg);color:var(--err)}}
+.badge.warn{{background:var(--warn-bg);color:var(--warn)}}
+.badge.info{{background:var(--info-bg);color:var(--info)}}
+.badge.valid{{background:var(--green-bg);color:var(--green)}}
+.badge.invalid{{background:var(--err-bg);color:var(--err)}}
+.grp-tag{{display:inline-block;background:var(--surface2);border:1px solid var(--border);
+          border-radius:4px;padding:1px 6px;font-size:10px;color:var(--muted);white-space:nowrap}}
+
+/* ── Arama ── */
+.toolbar{{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;align-items:center}}
+.filter-btn{{background:var(--surface2);border:1px solid var(--border);color:var(--text);
+             border-radius:6px;padding:5px 12px;cursor:pointer;font-size:12px;transition:all .15s}}
+.filter-btn:hover,.filter-btn.active{{background:var(--border)}}
+.search-box{{flex:1;min-width:180px;background:var(--surface2);border:1px solid var(--border);
+             color:var(--text);border-radius:6px;padding:5px 10px;font-size:12px;font-family:var(--mono)}}
+.search-box:focus{{outline:none;border-color:#4a5568}}
+
+/* ── Katlanabilir sorun bölümleri ── */
+.issue-section{{margin-bottom:24px}}
+
+.section-header{{
+    display:flex;align-items:center;gap:10px;
+    padding:12px 16px;
+    background:var(--surface);
+    border:1px solid var(--border);
+    border-radius:8px;
+    margin-bottom:8px;
+}}
+.section-icon{{font-size:16px}}
+.section-title{{font-size:14px;font-weight:600;flex:1}}
+.section-badge{{
+    padding:3px 10px;border-radius:20px;
+    font-size:12px;font-weight:700;
+}}
+
+.issue-table{{border-radius:8px;overflow:hidden;border:1px solid var(--border)}}
+.issue-table thead tr{{background:var(--surface2)}}
+
+/* Gizli satırlar */
+.extra-row{{display:none}}
+.extra-row.visible{{display:table-row}}
+
+/* Toggle butonu */
+.toggle-row td{{padding:0!important;border:none!important}}
+.expand-btn{{
+    width:100%;padding:10px 16px;
+    background:var(--surface);
+    border:none;border-top:1px solid var(--border);
+    color:var(--info);cursor:pointer;
+    font-size:13px;font-family:var(--font);
+    display:flex;align-items:center;justify-content:center;gap:8px;
+    transition:background .15s;
+}}
+.expand-btn:hover{{background:var(--surface2)}}
+.expand-arrow{{
+    display:inline-block;transition:transform .25s;
+    font-size:11px;
+}}
+.expand-btn.open .expand-arrow{{transform:rotate(180deg)}}
+
+/* ── Bar chart ── */
+.bar-row{{display:flex;align-items:center;gap:10px;margin-bottom:7px}}
+.bar-label{{width:280px;font-family:var(--mono);font-size:11px;color:var(--muted);flex-shrink:0;
+            overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.bar-track{{flex:1;height:9px;background:var(--surface2);border-radius:5px;overflow:hidden}}
+.bar-fill{{height:100%;border-radius:5px}}
+.bar-fill.error{{background:var(--err)}} .bar-fill.warning{{background:var(--warn)}} .bar-fill.info{{background:var(--info)}}
+.bar-count{{width:32px;text-align:right;font-weight:600;font-size:12px}}
+
+/* ── Stat kutuları ── */
+.stat-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:10px;margin-bottom:24px}}
+.stat-box{{background:var(--surface);border:1px solid var(--border);border-radius:8px;
+           padding:12px 16px;border-left:3px solid var(--info)}}
+.stat-rule{{display:block;font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:4px}}
+.stat-msg{{font-size:12px;line-height:1.5}}
+
+/* ── Analiz bilgi kutuları ── */
+.analysis-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-bottom:24px}}
+.analysis-card{{background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--info);
+                border-radius:10px;padding:16px;min-width:0}}
+.analysis-head{{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;margin-bottom:12px}}
+.analysis-head h3{{font-size:15px;margin-bottom:4px}}
+.analysis-head p{{font-size:12px;color:var(--muted);line-height:1.5}}
+.jump-btn{{background:var(--surface2);border:1px solid var(--border);color:var(--info);
+           border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;white-space:nowrap}}
+.jump-btn:hover{{background:var(--border)}}
+.analysis-metrics{{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:12px}}
+.analysis-metrics div{{background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:8px}}
+.analysis-metrics span{{display:block;font-size:10px;color:var(--muted);text-transform:uppercase}}
+.analysis-metrics b{{display:block;font-size:18px;margin-top:2px}}
+.analysis-metrics b.err{{color:var(--err)}} .analysis-metrics b.warn{{color:var(--warn)}} .analysis-metrics b.info{{color:var(--info)}}
+.info-pill-row{{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}}
+.info-pill{{background:var(--surface2);border:1px solid var(--border);border-radius:999px;
+            padding:3px 8px;font-family:var(--mono);font-size:10px;color:var(--muted)}}
+.analysis-list{{list-style:none;display:flex;flex-direction:column;gap:8px;max-height:360px;overflow:auto;padding-right:4px}}
+.analysis-list li{{background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:9px;font-size:12px;line-height:1.45}}
+.mini-sev{{display:inline-block;border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;margin-right:6px}}
+.mini-sev.error{{background:var(--err-bg);color:var(--err)}} .mini-sev.warning{{background:var(--warn-bg);color:var(--warn)}} .mini-sev.info{{background:var(--info-bg);color:var(--info)}}
+.mini-entity{{display:inline-block;color:var(--muted);font-family:var(--mono);font-size:10px;margin-left:6px}}
+
+/* ── Harita kartları ── */
+.map-section-header{{
+    display:flex;align-items:center;justify-content:space-between;
+    margin:28px 0 16px;
+}}
+.map-count-badge{{
+    background:var(--info-bg);color:var(--info);
+    border-radius:20px;padding:3px 12px;
+    font-size:12px;font-weight:600;
+}}
+
+.map-cards-grid{{display:flex;flex-direction:column;gap:12px;}}
+
+.map-card{{
+    background:var(--surface);
+    border:1px solid var(--border);
+    border-radius:12px;
+    overflow:hidden;
+    transition:border-color .2s;
+}}
+.map-card.available{{cursor:default}}
+.map-card.available:hover{{border-color:#4a5568}}
+.map-card.disabled{{opacity:.45}}
+
+.map-card-header{{
+    display:flex;align-items:center;gap:12px;
+    padding:14px 18px;
+    cursor:pointer;
+    user-select:none;
+}}
+.map-card.available .map-card-header:hover{{background:var(--surface2)}}
+
+.map-icon-lg{{font-size:22px;flex-shrink:0;width:36px;text-align:center}}
+.map-card-meta{{flex:1;min-width:0}}
+.map-card-title{{font-size:14px;font-weight:600;margin-bottom:1px}}
+.map-card-title.muted{{color:var(--muted)}}
+.map-card-desc{{font-size:12px;color:var(--muted)}}
+
+.map-header-right{{display:flex;align-items:center;gap:10px;flex-shrink:0}}
+.map-ext-link{{
+    color:var(--info);font-size:14px;
+    padding:4px 8px;border-radius:5px;
+    border:1px solid var(--border);
+    background:var(--surface2);
+    transition:background .15s;
+    text-decoration:none;
+}}
+.map-ext-link:hover{{background:var(--border)}}
+.map-toggle-arrow{{
+    color:var(--muted);font-size:12px;
+    transition:transform .25s;display:inline-block;
+}}
+.map-toggle-arrow.open{{transform:rotate(180deg)}}
+
+.map-status-badge{{
+    padding:3px 10px;border-radius:20px;
+    font-size:11px;font-weight:600;
+}}
+.map-status-badge.unavailable{{
+    background:rgba(139,148,158,.12);
+    color:var(--muted);
+    border:1px solid rgba(139,148,158,.25);
+}}
+
+/* Bilgi kutusu */
+.map-info-box{{
+    display:flex;align-items:flex-start;gap:10px;
+    margin:0 18px 0;
+    padding:10px 14px;
+    background:rgba(121,192,255,.07);
+    border:1px solid rgba(121,192,255,.2);
+    border-radius:8px;
+    font-size:12px;
+    line-height:1.6;
+    color:var(--text);
+}}
+.map-info-icon{{
+    flex-shrink:0;width:20px;height:20px;
+    background:var(--info);color:#0d1117;
+    border-radius:50%;display:flex;align-items:center;justify-content:center;
+    font-size:11px;font-weight:700;margin-top:1px;
+}}
+.map-info-text{{flex:1}}
+.map-info-close{{
+    flex-shrink:0;background:none;border:none;
+    color:var(--muted);cursor:pointer;font-size:14px;
+    padding:0 2px;line-height:1;
+}}
+.map-info-close:hover{{color:var(--text)}}
+
+/* İframe */
+.map-body{{padding:0 18px 18px}}
+.map-iframe{{
+    width:100%;height:520px;
+    border-radius:8px;border:1px solid var(--border);
+    background:var(--surface2);
+    display:block;margin-top:12px;
+}}
+
+.map-unavailable-body{{
+    padding:20px 18px;
+    color:var(--muted);font-size:13px;
+}}
+
+.hidden{{display:none!important}}
+</style>
+</head>
+<body>
+
+<header>
+    <div>
+        <h1>🚌 GTFS Doğrulama Raporu</h1>
+        <p style="color:var(--muted);font-size:12px;margin-top:2px">Otomatik oluşturuldu — gtfs_validator</p>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <a class="header-btn" href="#section-errors">❌ Hatalar</a>
+        <a class="header-btn" href="#section-warnings">⚠️ Uyarılar</a>
+        <a class="header-btn" href="#section-infos">ℹ️ Bilgiler</a>
+        <a class="header-btn" href="#section-maps">🗺️ Haritalar</a>
+    </div>
+</header>
+
+<div class="container">
+
+    <!-- Özet kartlar -->
+    <div class="cards">{cards}</div>
+
+    <!-- Grup nav -->
+    <h2>Kural Grupları</h2>
+    <div class="group-nav">
+        <button class="grp-btn active" data-group="all" onclick="filterGroup('all',this)">
+            ☰ Tümü <span class="badge info">{len(r.issues)}</span>
+        </button>
+        {group_nav}
+    </div>
+
+    {analysis_info_boxes}
+
+    <!-- İstatistikler -->
+    {f'<h2>İstatistikler</h2><div class="stat-grid">{stat_boxes}</div>' if stat_boxes else ''}
+
+    <!-- Dosya özeti -->
+    <h2>Dosya Bazlı Özet</h2>
+    <table>
+        <thead><tr><th>Dosya</th><th>Hata</th><th>Uyarı</th><th>Bilgi</th></tr></thead>
+        <tbody>{file_rows}</tbody>
+    </table>
+
+    <!-- Kural sıklığı -->
+    <h2>Kural Sıklığı (Top 15)</h2>
+    <div>{bar_rows}</div>
+
+    <!-- Katlanabilir sorun bölümleri -->
+    <h2 style="margin-top:32px">Sorunlar</h2>
+    <div class="toolbar">
+        <input class="search-box" id="search" type="text"
+               placeholder="Mesaj, kural ID, entity_id, dosya ara..."
+               oninput="liveSearch(this.value)">
+    </div>
+
+    {errors_section}
+    {warnings_section}
+    {infos_section}
+
+    <!-- Haritalar -->
+    <div class="map-section-header" id="section-maps">
+        <h2 style="margin:0">🗺️ Haritalar &amp; Grafikler</h2>
+        <span class="map-count-badge">{available_count} / {len(MAP_DEFINITIONS)} hazır</span>
+    </div>
+    <div class="map-cards-grid">
+        {map_cards_html}
+    </div>
+
+</div>
+
+<script>
+// ── Grup filtresi ────────────────────────────────────────────
+let _grp = 'all';
+function filterGroup(grp, btn) {{
+    _grp = grp;
+    document.querySelectorAll('.grp-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    applyFilters();
+}}
+
+function applyFilters() {{
+    const q = document.getElementById('search').value.toLowerCase();
+    const hasActiveFilter = _grp !== 'all' || !!q;
+    document.querySelectorAll('.issue-table tbody tr[data-group]').forEach(row => {{
+        const grp = row.dataset.group;
+        const txt = row.textContent.toLowerCase();
+        const grpOk = _grp === 'all' || grp === _grp;
+        const txtOk = !q || txt.includes(q);
+        const isExtra = row.classList.contains('extra-row');
+        if (!grpOk || !txtOk) {{
+            row.classList.add('hidden');
+            if (isExtra && hasActiveFilter) row.classList.remove('visible');
+        }} else {{
+            row.classList.remove('hidden');
+            if (isExtra && hasActiveFilter) row.classList.add('visible');
+            if (isExtra && !hasActiveFilter) row.classList.remove('visible');
+        }}
+    }});
+    document.querySelectorAll('.toggle-row').forEach(tr => {{
+        tr.classList.toggle('hidden', hasActiveFilter);
+    }});
+}}
+
+function liveSearch(q) {{
+    applyFilters();
+}}
+
+// ── Katlanabilir bölümler ────────────────────────────────────
+function toggleSection(key, extraCount, btn) {{
+    const tbody = document.getElementById('tbody-' + key);
+    const extras = tbody.querySelectorAll('.extra-row');
+    const isOpen = btn.classList.contains('open');
+
+    if (isOpen) {{
+        extras.forEach(r => {{ r.classList.remove('visible'); r.classList.remove('hidden'); }});
+        btn.classList.remove('open');
+        btn.querySelector('.expand-text').textContent = extraCount + ' sonuç daha göster';
+        btn.querySelector('.expand-arrow').style.transform = '';
+    }} else {{
+        extras.forEach(r => {{ r.classList.add('visible'); }});
+        btn.classList.add('open');
+        btn.querySelector('.expand-text').textContent = 'Daha azını göster';
+        btn.querySelector('.expand-arrow').style.transform = 'rotate(180deg)';
+    }}
+}}
+
+// ── Harita kartları ─────────────────────────────────────────
+function toggleMapCard(cardId, iframeId, headerEl) {{
+    const body    = document.getElementById('map-body-' + cardId);
+    const arrow   = headerEl.querySelector('.map-toggle-arrow');
+    const iframe  = document.getElementById(iframeId);
+    const isOpen  = body.style.display !== 'none';
+
+    if (isOpen) {{
+        body.style.display = 'none';
+        arrow.classList.remove('open');
+    }} else {{
+        body.style.display = 'block';
+        arrow.classList.add('open');
+        // lazy load: src'yi sadece ilk açılışta yükle
+        if (!iframe.src || iframe.src === window.location.href) {{
+            iframe.src = iframe.dataset.src;
+        }}
+    }}
+}}
+</script>
+
+</body>
+</html>
+""" 

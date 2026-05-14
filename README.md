@@ -1,0 +1,51 @@
+# GTFS + Akıllı Kart Validatörü
+
+GTFS feed ile akıllı kart işlem verisini ortak bir kural setiyle doğrulayan Python aracı. Yapısal hatalar, ilişki tutarsızlıkları, validatör cihaz anomalileri, sefer/yön bozuklukları ve doluluk/iniş tahminleri için **76+ kural** çalıştırır.
+
+## Kurulum
+
+```bash
+git clone <repo-url>
+cd validator
+pip install -r requirements.txt
+```
+
+## Kullanım
+
+```bash
+# Sadece GTFS doğrulama
+python main.py path/to/gtfs.zip
+
+# Akıllı kart verisi ile (Faz 1 kuralları için gerekli)
+python main.py gtfs.zip --smartcard-data smartcard.csv
+
+# HTML + JSON rapor üret
+python main.py gtfs.zip \
+    --smartcard-data smartcard.csv \
+    --html --html-out rapor.html \
+    --json --json-out rapor.json
+```
+
+## Modüller
+
+| Dosya | Açıklama |
+|---|---|
+| `main.py` | CLI giriş noktası |
+| `validator.py` | Orkestratör (GTFSValidator sınıfı) |
+| `rules_engine.py` | Temel kural motoru (STRUCTURE, RELATIONS, QUALITY, SMARTCARD, VALIDATOR, OCCUPANCY, ALIGHTING, STATS) |
+| `phase1_rules.py` | Faz 1 ek kuralları (P1-01 … P1-18) |
+| `schemas.py` | GTFS şema tanımları |
+| `report.py` | HTML/JSON rapor üreteçleri |
+| `maps.py` | GTFSVisualizer — harita çıktıları |
+
+## Çıkış Kodları
+
+| Kod | Anlam |
+|---|---|
+| 0 | Sorun yok |
+| 1 | En az bir ERROR |
+| 2 | Dosya bulunamadı |
+
+## Faz 1 Kuralları
+
+Yeni eklenen `phase1_rules.py` modülü 18 ek kural çalıştırır: timestamp yığılması, tam-satır duplicate, bbox dışı koordinat, koord ↔ stop_id mesafe uyumsuzluğu, GPS donması, trip içi durak çeşitliliği, yön bütünlüğü, trip süresi, tripId tekrar kullanımı, stop_order bozulması, plaka format, shape_id kapsama, domain mismatch, transfer tutarsızlığı.
