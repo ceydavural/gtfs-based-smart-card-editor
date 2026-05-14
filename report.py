@@ -133,6 +133,28 @@ SMARTCARD_ANOMALY_RULES = {
 
 PREVIEW_COUNT = 5  # her kategoride başlangıçta gösterilecek satır sayısı
 
+# Faz 1 ve faz etiketi olmayan 18 kural (phase1_rules.py'deki tüm P1-* kuralları)
+PHASE1_RULES = [
+    ("P1-01", "Timestamp yığılması",                         "Yapı / Zaman"),
+    ("P1-02", "Tam-satır duplicate boarding",                "Yapı"),
+    ("P1-03", "Bbox dışı koordinat",                         "Konum"),
+    ("P1-04", "Null island (0,0)",                           "Konum"),
+    ("P1-05", "Koord ↔ stop_id mesafe uyumsuzluğu",          "Konum"),
+    ("P1-06", "Validatör donmuş GPS",                        "Validatör / GPS"),
+    ("P1-07", "Trip'teki tüm basımlar tek duraktan",         "Sefer"),
+    ("P1-08", "Trip'te <3 farklı durak (yüksek tap)",        "Sefer"),
+    ("P1-09", "Yön alanı eksik / geçersiz",                  "Yön"),
+    ("P1-10", "SC yön dengesizliği / tek yön",               "Yön"),
+    ("P1-11", "SC trip süresi anomalisi (kısa/uzun)",        "Zaman"),
+    ("P1-12", "TripId tekrar kullanımı",                     "Sefer / TripId"),
+    ("P1-13", "Trip içi stop_order geri sıçraması",          "Sefer"),
+    ("P1-14", "Plaka format ihlali",                         "Araç"),
+    ("P1-15", "GTFS shape_id kapsama eksikliği",             "GTFS"),
+    ("P1-16", "Kolon domain mismatch",                       "Yapı"),
+    ("P1-17", "Random outlier koordinat",                    "Konum"),
+    ("P1-18", "isTransfer ↔ önceki basım tutarsızlığı",      "Kart"),
+]
+
 
 class ReportBuilder:
     def __init__(self, report: ValidationReport, reports_dir: str = "reports"):
@@ -443,6 +465,42 @@ class ReportBuilder:
                 </div>
                 <span class="bar-count">{count}</span>
             </div>"""
+
+        # ── Faz 1 özet tablosu (18 kural — bulgu üretmeyen 0 ile gösterilir) ────
+        phase1_rows = ""
+        phase1_total_issues = 0
+        phase1_active_count = 0
+        for prefix, title, kategori in PHASE1_RULES:
+            # Bu prefix'le başlayan tüm issue'ları say (P1-11_TOO_SHORT, P1-11_TOO_LONG vb. toplanır)
+            matching = [i for i in r.issues if i.rule_id.startswith(prefix)]
+            count = len(matching)
+            phase1_total_issues += count
+            if count > 0:
+                phase1_active_count += 1
+                # Severity dağılımı
+                err_n  = sum(1 for x in matching if x.severity == "ERROR")
+                warn_n = sum(1 for x in matching if x.severity == "WARNING")
+                info_n = sum(1 for x in matching if x.severity == "INFO")
+                badges = []
+                if err_n:  badges.append(f'<span class="badge err">{err_n} hata</span>')
+                if warn_n: badges.append(f'<span class="badge warn">{warn_n} uyarı</span>')
+                if info_n: badges.append(f'<span class="badge info">{info_n} bilgi</span>')
+                badge_str = " ".join(badges)
+                status_icon = "✅"
+                row_class = "phase1-active"
+            else:
+                badge_str = '<span class="badge" style="background:#30363d;color:#8b949e">0 bulgu</span>'
+                status_icon = "⚪"
+                row_class = "phase1-silent"
+
+            phase1_rows += f"""
+            <tr class="{row_class}">
+                <td class="mono small">{status_icon} {prefix}</td>
+                <td>{html.escape(title)}</td>
+                <td><span class="badge" style="background:#21262d;color:#8b949e">{kategori}</span></td>
+                <td class="num">{count}</td>
+                <td>{badge_str}</td>
+            </tr>"""
 
         # ── İstatistik kutuları ───────────────────────────────────
         stat_boxes = ""
@@ -789,6 +847,25 @@ tbody tr:hover{{background:var(--surface2)}}
     <table>
         <thead><tr><th>Dosya</th><th>Hata</th><th>Uyarı</th><th>Bilgi</th></tr></thead>
         <tbody>{file_rows}</tbody>
+    </table>
+
+    <!-- Faz 1 özeti — 18 kural kategori kategori -->
+    <h2>Faz 1 Kural Özeti
+        <span style="font-size:14px;font-weight:normal;color:#8b949e;margin-left:8px">
+            ({phase1_active_count}/18 kural tetiklendi · toplam {phase1_total_issues} bulgu)
+        </span>
+    </h2>
+    <table>
+        <thead>
+            <tr>
+                <th>Kural ID</th>
+                <th>Açıklama</th>
+                <th>Kategori</th>
+                <th>Bulgu</th>
+                <th>Severity Dağılımı</th>
+            </tr>
+        </thead>
+        <tbody>{phase1_rows}</tbody>
     </table>
 
     <!-- Kural sıklığı -->
