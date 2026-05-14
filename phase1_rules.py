@@ -164,7 +164,7 @@ def _p1_timestamp_clustering(rows: list[dict]) -> list[Issue]:
     G = RuleGroup.SMARTCARD
 
     ts_col = _col(rows, "timestamp", "datetime", "time", "zaman",
-                  "saat", "boarding_time")
+                  "saat", "boarding_time", "date", "transactionTime", "tap_time")
     if not ts_col:
         return issues
 
@@ -202,7 +202,7 @@ def _p1_duplicate_boarding(rows: list[dict]) -> list[Issue]:
     G = RuleGroup.SMARTCARD
 
     card_col = _col(rows, "card_id", "masked_card_id", "kart_id", "mifareId")
-    ts_col   = _col(rows, "timestamp", "datetime", "time", "zaman", "boarding_time")
+    ts_col   = _col(rows, "timestamp", "datetime", "time", "zaman", "boarding_time", "date", "transactionTime")
     val_col  = _col(rows, "validatorNo", "validator_no", "validator_id")
     trip_col = _col(rows, "trip_id", "tripId", "sefer_id")
     stop_col = _col(rows, "stop_id", "stopId", "durak_id")
@@ -577,7 +577,7 @@ def _p1_sc_direction_imbalance(rows: list[dict], ctx: RuleContext) -> list[Issue
     issues: list[Issue] = []
     G = RuleGroup.SMARTCARD
 
-    route_col = _col(rows, "route_id", "hat_id", "routeid")
+    route_col = _col(rows, "route_id", "hat_id", "routeid", "routeNo", "route_no")
     dir_col   = _col(rows, "direction", "yon", "direction_id")
     if not (route_col and dir_col):
         return issues
@@ -648,7 +648,7 @@ def _p1_sc_trip_duration(rows: list[dict]) -> list[Issue]:
     G = RuleGroup.SMARTCARD
 
     trip_col = _col(rows, "trip_id", "tripId", "sefer_id")
-    ts_col   = _col(rows, "timestamp", "datetime", "time", "boarding_time")
+    ts_col   = _col(rows, "timestamp", "datetime", "time", "boarding_time", "date", "transactionTime")
     if not (trip_col and ts_col):
         return issues
 
@@ -712,7 +712,7 @@ def _p1_sc_trip_id_reuse(rows: list[dict]) -> list[Issue]:
 
     trip_col  = _col(rows, "trip_id", "tripId", "sefer_id")
     plate_col = _col(rows, "plate", "plaka", "vehicle_id", "arac_id")
-    ts_col    = _col(rows, "timestamp", "datetime", "time", "boarding_time")
+    ts_col    = _col(rows, "timestamp", "datetime", "time", "boarding_time", "date", "transactionTime")
     if not (trip_col and ts_col):
         return issues
 
@@ -778,7 +778,7 @@ def _p1_sc_stop_order_backwards(rows: list[dict]) -> list[Issue]:
     trip_col  = _col(rows, "trip_id", "tripId", "sefer_id")
     order_col = _col(rows, "stop_order", "stopOrder", "stop_sequence", "stopSequence",
                      "durak_sira", "siralama")
-    ts_col    = _col(rows, "timestamp", "datetime", "time", "boarding_time")
+    ts_col    = _col(rows, "timestamp", "datetime", "time", "boarding_time", "date", "transactionTime")
     if not (trip_col and order_col and ts_col):
         return issues
 
@@ -1002,7 +1002,7 @@ def _p1_transfer_consistency(rows: list[dict]) -> list[Issue]:
     G = RuleGroup.SMARTCARD
 
     card_col  = _col(rows, "card_id", "masked_card_id", "kart_id", "mifareId")
-    ts_col    = _col(rows, "timestamp", "datetime", "time", "boarding_time")
+    ts_col    = _col(rows, "timestamp", "datetime", "time", "boarding_time", "date", "transactionTime")
     transfer_col = _col(rows, "isTransfer", "is_transfer", "transfer",
                         "aktarma", "is_aktarma")
     route_col = _col(rows, "route_id", "hat_id", "routeNo")
@@ -1026,7 +1026,7 @@ def _p1_transfer_consistency(rows: list[dict]) -> list[Issue]:
     false_negative = 0   # transfer=false ama hat değişmiş ve aktarma penceresinde
 
     for card, items in by_card.items():
-        items.sort()
+        items.sort(key=lambda x: x[0])
         for i in range(1, len(items)):
             prev_dt, prev_r = items[i-1]
             cur_dt,  cur_r  = items[i]
