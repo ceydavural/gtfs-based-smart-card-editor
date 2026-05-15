@@ -496,6 +496,78 @@ class ReportBuilder:
             stat_card("🔗 SC Uyuşmaz", sc_mismatch_count,   "sc-mismatch") if sc_mismatch_count else "",
         ])
 
+        issue_total = len(r.issues)
+        non_info_total = len(errors) + len(warnings)
+        error_pct = pct(len(errors), issue_total)
+        warning_pct = pct(len(warnings), issue_total)
+        info_pct = pct(len(infos), issue_total)
+        important_pct = pct(len(errors), non_info_total)
+        status_label = "Kritik hata var" if errors else "Kritik hata yok"
+        status_cls = "bad" if errors else "good"
+        status_text = (
+            "Rapor üretildi; önce kırmızı HATA kayıtları incelenmeli. Bu kayıtlar veri kullanımı veya eşleşme sonuçlarını doğrudan etkileyebilir."
+            if errors else
+            "Rapor üretildi; kritik hata bulunmadı. Uyarılar yine de veri kalitesi açısından gözden geçirilmeli."
+        )
+
+        def executive_metric(label: str, value: str, detail: str, cls: str = "") -> str:
+            return f"""<div class="exec-metric {cls}">
+                <div class="exec-metric-label">{label}</div>
+                <div class="exec-metric-value">{value}</div>
+                <div class="exec-metric-detail">{detail}</div>
+            </div>"""
+
+        executive_metrics = "".join([
+            executive_metric("Önemli hata oranı", important_pct, f"{len(errors):,} hata / {non_info_total:,} hata+uyarı", "danger" if errors else "ok"),
+            executive_metric("Tüm sorunlarda hata", error_pct, f"Toplam {issue_total:,} kaydın {len(errors):,} tanesi", "danger" if errors else "ok"),
+            executive_metric("Uyarı oranı", warning_pct, f"{len(warnings):,} uyarı kaydı", "warn" if warnings else ""),
+            executive_metric("Bilgi oranı", info_pct, f"{len(infos):,} bilgilendirme kaydı", "info"),
+            executive_metric("SC anomali", f"{sc_anomaly_count:,}", "Akıllı kart anomali kuralı", "purple" if sc_anomaly_count else ""),
+            executive_metric("SC uyuşmazlık", f"{sc_mismatch_count:,}", "GTFS ile eşleşmeyen kayıt", "orange" if sc_mismatch_count else ""),
+        ])
+
+        impact_summary_cards = ""
+        if impact.get("available"):
+            m = impact["metrics"]
+            impact_summary_cards = "".join([
+                executive_metric("Etkilenen basım", pct(m["boardings"]["error"], m["boardings"]["total"]), f'{m["boardings"]["error"]:,} / {m["boardings"]["total"]:,} ERROR', "danger" if m["boardings"]["error"] else "ok"),
+                executive_metric("Etkilenen trip", pct(m["trips"]["error"], m["trips"]["total"]), f'{m["trips"]["error"]:,} / {m["trips"]["total"]:,} ERROR', "danger" if m["trips"]["error"] else "ok"),
+                executive_metric("Etkilenen araç", pct(m["vehicles"]["error"], m["vehicles"]["total"]), f'{m["vehicles"]["error"]:,} / {m["vehicles"]["total"]:,} ERROR', "danger" if m["vehicles"]["error"] else "ok"),
+                executive_metric("Etkilenen kart", pct(m["cards"]["error"], m["cards"]["total"]), f'{m["cards"]["error"]:,} / {m["cards"]["total"]:,} ERROR', "danger" if m["cards"]["error"] else "ok"),
+            ])
+
+        group_summary_rows = ""
+        for grp, items in sorted(r.by_group().items(), key=lambda kv: sum(1 for i in kv[1] if i.severity == "ERROR"), reverse=True)[:6]:
+            e = sum(1 for i in items if i.severity == "ERROR")
+            w = sum(1 for i in items if i.severity == "WARNING")
+            inf = sum(1 for i in items if i.severity == "INFO")
+            group_summary_rows += f"""
+            <tr>
+                <td>{GROUP_ICONS.get(grp, '')} {GROUP_LABELS.get(grp, grp.value)}</td>
+                <td class="num"><span class="badge err">{e}</span></td>
+                <td class="num"><span class="badge warn">{w}</span></td>
+                <td class="num"><span class="badge info">{inf}</span></td>
+            </tr>"""
+
+        important_rule_rows = ""
+        for rule_id, count in Counter(i.rule_id for i in errors).most_common(5):
+            sample = next((i for i in errors if i.rule_id == rule_id), None)
+            important_rule_rows += f"""
+            <tr>
+                <td class="mono">{html.escape(rule_id)}</td>
+                <td class="num"><span class="badge err">{count}</span></td>
+                <td>{html.escape(sample.message if sample else '')}</td>
+            </tr>"""
+        if not important_rule_rows:
+            important_rule_rows = """<tr><td colspan="3" class="empty-cell">Kritik hata bulunmadı.</td></tr>"""
+
+        executive_impact_block = (
+            f"""<h2>Etkilenen veri yüzdeleri</h2>
+            <div class="exec-grid impact-exec-grid">{impact_summary_cards}</div>"""
+            if impact_summary_cards else
+            """<div class="exec-note">Etkilenen basım/trip/araç/kart yüzdeleri için etiketli smartcard ham veri çıktısı bulunamadı.</div>"""
+        )
+
         # ── Grup nav ──────────────────────────────────────────────
         group_nav = ""
         for grp in RuleGroup:
@@ -685,6 +757,47 @@ header h1{{font-size:20px;font-weight:700}}
 .header-btn:hover{{background:var(--border)}}
 
 .container{{max-width:1320px;margin:0 auto;padding:24px 32px}}
+.page.hidden-page{{display:none}}
+
+/* ── Yönetici özeti ── */
+.executive-page{{min-height:calc(100vh - 78px);display:flex;flex-direction:column;gap:22px}}
+.executive-hero{{
+    background:var(--surface);
+    border:1px solid var(--border);
+    border-radius:10px;
+    padding:26px;
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    gap:24px;
+    align-items:center;
+}}
+.executive-kicker{{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px}}
+.executive-hero h2{{font-size:28px;line-height:1.2;color:var(--text);text-transform:none;letter-spacing:0;margin:0 0 10px;display:block}}
+.executive-hero p{{color:var(--muted);font-size:14px;max-width:760px}}
+.status-pill{{display:inline-flex;align-items:center;justify-content:center;border-radius:999px;padding:8px 14px;font-weight:700;font-size:13px;white-space:nowrap}}
+.status-pill.good{{background:var(--green-bg);color:var(--green);border:1px solid rgba(86,211,100,.3)}}
+.status-pill.bad{{background:var(--err-bg);color:var(--err);border:1px solid rgba(255,123,114,.3)}}
+.exec-actions{{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}}
+.primary-action,.secondary-action{{border-radius:7px;padding:10px 16px;font-size:13px;font-weight:700;cursor:pointer;text-decoration:none;border:1px solid var(--border)}}
+.primary-action{{background:var(--info);color:#0d1117;border-color:var(--info)}}
+.primary-action:hover{{filter:brightness(1.08)}}
+.secondary-action{{background:var(--surface2);color:var(--info)}}
+.secondary-action:hover{{background:var(--border)}}
+.exec-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}}
+.exec-metric{{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px;border-left:4px solid var(--border)}}
+.exec-metric.danger{{border-left-color:var(--err)}} .exec-metric.warn{{border-left-color:var(--warn)}}
+.exec-metric.info{{border-left-color:var(--info)}} .exec-metric.ok{{border-left-color:var(--green)}}
+.exec-metric.purple{{border-left-color:var(--purple)}} .exec-metric.orange{{border-left-color:var(--orange)}}
+.exec-metric-label{{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px}}
+.exec-metric-value{{font-size:28px;font-weight:800;margin-top:4px}}
+.exec-metric-detail{{font-size:12px;color:var(--muted);margin-top:4px}}
+.exec-two-col{{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:16px}}
+.exec-panel{{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px;min-width:0}}
+.exec-panel h2{{margin-top:0}}
+.exec-table{{border:1px solid var(--border);border-radius:8px;overflow:hidden}}
+.exec-table td:last-child{{font-size:12px;color:var(--muted)}}
+.empty-cell{{text-align:center;color:var(--muted);padding:18px!important}}
+.exec-note{{background:var(--surface);border:1px dashed var(--border);border-radius:8px;padding:14px;color:var(--muted);font-size:13px}}
 
 /* ── Özet kartlar ── */
 .cards{{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:28px}}
@@ -942,29 +1055,81 @@ tbody tr:hover{{background:var(--surface2)}}
 
 .muted-note{{color:var(--muted);font-size:12px;margin:6px 0 12px}}
 .hidden{{display:none!important}}
+@media (max-width: 760px){{
+    header{{padding:16px}}
+    .container{{padding:18px 16px}}
+    .executive-hero{{grid-template-columns:1fr;padding:20px}}
+    .executive-hero h2{{font-size:23px}}
+    .exec-two-col{{grid-template-columns:1fr}}
+    .bar-label{{width:150px}}
+}}
 </style>
 </head>
 <body>
 
 <header>
-    <div>
-        <h1>🚌 GTFS Doğrulama Raporu</h1>
-        <p style="color:var(--muted);font-size:12px;margin-top:2px">Otomatik oluşturuldu — gtfs_validator</p>
-    </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <a class="header-btn" href="#section-errors">❌ Hatalar</a>
-        <a class="header-btn" href="#section-warnings">⚠️ Uyarılar</a>
-        <a class="header-btn" href="#section-infos">ℹ️ Bilgiler</a>
-        {trip_match_header_link}
-        {annotated_header_link}
-        <a class="header-btn" href="#section-maps">🗺️ Haritalar</a>
-    </div>
-</header>
+	    <div>
+	        <h1>🚌 GTFS Doğrulama Raporu</h1>
+	        <p style="color:var(--muted);font-size:12px;margin-top:2px">Otomatik oluşturuldu — gtfs_validator</p>
+	    </div>
+	    <div style="display:flex;gap:8px;flex-wrap:wrap">
+	        <button class="header-btn" onclick="showReportPage('summary')">Yönetici Özeti</button>
+	        <button class="header-btn" onclick="showReportPage('detail','#section-errors')">❌ Hatalar</button>
+	        <button class="header-btn" onclick="showReportPage('detail','#section-warnings')">⚠️ Uyarılar</button>
+	        <button class="header-btn" onclick="showReportPage('detail','#section-infos')">ℹ️ Bilgiler</button>
+	        {trip_match_header_link}
+	        {annotated_header_link}
+	        <button class="header-btn" onclick="showReportPage('detail','#section-maps')">🗺️ Haritalar</button>
+	    </div>
+	</header>
+	
+	<div class="container">
 
-<div class="container">
+    <section id="summary-page" class="page executive-page">
+        <div class="executive-hero">
+            <div>
+                <div class="executive-kicker">1. Sayfa · Yönetici Özeti</div>
+                <h2>GTFS doğrulama sonucu: <span class="status-pill {status_cls}">{status_label}</span></h2>
+                <p>{status_text}</p>
+                <div class="exec-actions">
+                    <button class="primary-action" onclick="showReportPage('detail')">2. Sayfaya Geç: Detaylı Rapor</button>
+                    <button class="secondary-action" onclick="showReportPage('detail','#section-errors')">Hataları Aç</button>
+                </div>
+            </div>
+            <div class="exec-metric {'danger' if errors else 'ok'}">
+                <div class="exec-metric-label">Toplam sorun</div>
+                <div class="exec-metric-value">{issue_total:,}</div>
+                <div class="exec-metric-detail">Hata {len(errors):,} · Uyarı {len(warnings):,} · Bilgi {len(infos):,}</div>
+            </div>
+        </div>
 
-    <!-- Özet kartlar -->
-    <div class="cards">{cards}</div>
+        <h2>Önemli oranlar</h2>
+        <div class="exec-grid">{executive_metrics}</div>
+
+        {executive_impact_block}
+
+        <div class="exec-two-col">
+            <div class="exec-panel">
+                <h2>Kural grupları</h2>
+                <table class="exec-table">
+                    <thead><tr><th>Grup</th><th>Hata</th><th>Uyarı</th><th>Bilgi</th></tr></thead>
+                    <tbody>{group_summary_rows}</tbody>
+                </table>
+            </div>
+            <div class="exec-panel">
+                <h2>En önemli hata kuralları</h2>
+                <table class="exec-table">
+                    <thead><tr><th>Kural ID</th><th>Adet</th><th>Örnek mesaj</th></tr></thead>
+                    <tbody>{important_rule_rows}</tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+
+    <section id="detail-page" class="page detail-page hidden-page">
+	
+	    <!-- Özet kartlar -->
+	    <div class="cards">{cards}</div>
 
     <!-- Grup nav -->
     <h2>Kural Grupları</h2>
@@ -1033,24 +1198,55 @@ tbody tr:hover{{background:var(--surface2)}}
         <span class="map-count-badge">{available_count} / {len(MAP_DEFINITIONS)} hazır</span>
     </div>
     {maps_open_note}
-    <div class="map-cards-grid">
-        {map_cards_html}
-    </div>
+	    <div class="map-cards-grid">
+	        {map_cards_html}
+	    </div>
 
-</div>
+    </section>
+	
+	</div>
 
 <script>
+// ── Sayfa geçişi ─────────────────────────────────────────────
+function showReportPage(page, anchor) {{
+    const summary = document.getElementById('summary-page');
+    const detail = document.getElementById('detail-page');
+    const showDetail = page === 'detail';
+
+    summary.classList.toggle('hidden-page', showDetail);
+    detail.classList.toggle('hidden-page', !showDetail);
+
+    if (showDetail) {{
+        window.location.hash = anchor || '#detail-page';
+        requestAnimationFrame(() => {{
+            const target = anchor ? document.querySelector(anchor) : detail;
+            if (target) target.scrollIntoView({{behavior:'smooth', block:'start'}});
+        }});
+    }} else {{
+        window.location.hash = '#summary';
+        window.scrollTo({{top:0, behavior:'smooth'}});
+    }}
+}}
+
+window.addEventListener('DOMContentLoaded', () => {{
+    if (window.location.hash && window.location.hash !== '#summary') {{
+        showReportPage('detail', window.location.hash);
+    }}
+}});
+
 // ── Grup filtresi ────────────────────────────────────────────
 let _grp = 'all';
 function filterGroup(grp, btn) {{
     _grp = grp;
+    showReportPage('detail');
     document.querySelectorAll('.grp-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
+    if (btn) btn.classList.add('active');
     applyFilters();
 }}
 
 function applyFilters() {{
-    const q = document.getElementById('search').value.toLowerCase();
+    const search = document.getElementById('search');
+    const q = search ? search.value.toLowerCase() : '';
     const hasActiveFilter = _grp !== 'all' || !!q;
     document.querySelectorAll('.issue-table tbody tr[data-group]').forEach(row => {{
         const grp = row.dataset.group;
