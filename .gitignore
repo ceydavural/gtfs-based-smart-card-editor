@@ -3,6 +3,7 @@
 *.tsv
 *.zip
 *.parquet
+*.xlsx
 
 # ─── Üretilen raporlar ────────────────────────────────────────
 gtfs_report.html

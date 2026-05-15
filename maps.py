@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 from folium.plugins import HeatMap
 
+from rules_engine import RuleContext, build_trip_time_alignment
+
 warnings.filterwarnings("ignore", category=UserWarning, module="folium")
 
 
@@ -784,6 +786,28 @@ function updatePie(){{const rid=document.getElementById('routeSelect').value;if(
         sc_routes = clean_set(sc[sc_route_col]) if sc_route_col else set()
         sc_trips = clean_set(sc[sc_trip_col]) if sc_trip_col else set()
 
+        def rows_for_ctx(fname: str) -> list[dict]:
+            df = self.data.get(fname, pd.DataFrame())
+            if df is None or df.empty:
+                return []
+            return df.fillna("").astype(str).to_dict("records")
+
+        trip_alignment = None
+        if {"trips.txt", "stop_times.txt"}.issubset(self.data.keys()) and not sc.empty:
+            try:
+                ctx = RuleContext(
+                    files={
+                        "trips.txt": rows_for_ctx("trips.txt"),
+                        "stop_times.txt": rows_for_ctx("stop_times.txt"),
+                        "calendar.txt": rows_for_ctx("calendar.txt"),
+                        "calendar_dates.txt": rows_for_ctx("calendar_dates.txt"),
+                    },
+                    smartcard_rows=sc.fillna("").astype(str).to_dict("records"),
+                )
+                trip_alignment = build_trip_time_alignment(ctx)
+            except Exception as e:
+                print(f"  WARN smartcard_match_report: trip saat eslesmesi hesaplanamadi: {e}")
+
         def build(gtfs_set, sc_set, entity):
             matched = len(gtfs_set & sc_set)
             return {
@@ -796,10 +820,29 @@ function updatePie(){{const rid=document.getElementById('routeSelect').value;if(
                 "matched": matched,
             }
 
+        def build_trip_time_table():
+            if not trip_alignment or trip_alignment.get("skipped"):
+                return build(gtfs_trips, sc_trips, "Sefer (trip_id)")
+            matched_rows = trip_alignment.get("matched_rows", [])
+            card_only_rows = trip_alignment.get("card_only_rows", [])
+            gtfs_only_rows = trip_alignment.get("gtfs_only_rows", [])
+            return {
+                "entity": "Sefer (başlangıç saati)",
+                "mode": "time_match",
+                "only_gtfs": [row["id"] for row in gtfs_only_rows],
+                "only_sc": [row["id"] for row in card_only_rows],
+                "both": [row["id"] for row in matched_rows],
+                "total_gtfs": len(matched_rows) + len(gtfs_only_rows),
+                "total_sc": len(matched_rows) + len(card_only_rows),
+                "matched": len(matched_rows),
+                "card_only": len(card_only_rows),
+                "gtfs_only": len(gtfs_only_rows),
+            }
+
         tables = [
             build(gtfs_stops, sc_stops, "Durak (stop_id)"),
             build(gtfs_routes, sc_routes, "Hat (route_id)"),
-            build(gtfs_trips, sc_trips, "Sefer (trip_id)"),
+            build_trip_time_table(),
         ]
         tables_json = json.dumps(tables, ensure_ascii=False)
         html = f"""<!DOCTYPE html>
@@ -819,8 +862,9 @@ const TABLES={tables_json};
 function esc(v){{return String(v).replace(/[&<>"']/g,m=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m]));}}
 function labelName(t){{return t.entity.split(' ')[0].toLowerCase();}}
 function qualityText(pct){{if(pct>=95)return ['good','Cok iyi eslesme. Bu alanda GTFS ve akilli kart verisi buyuk olcude uyumlu.'];if(pct>=75)return ['info','Orta seviye eslesme. Analiz yapilabilir ama eslesmeyen ID listesi kontrol edilmeli.'];return ['warn','Dusuk eslesme. Bu alanda raporlar eksik veya yaniltici olabilir. Once ID uyumu duzeltilmeli.'];}}
+function timePct(v,total){{return total?Number((v/total*100).toFixed(1)):0;}}
 function list(ids,color,limit=80){{if(!ids.length)return '<div class="empty">Yok - bu iyi.</div>';const shown=ids.slice(0,limit).map(id=>'<div class="id-item" style="color:'+color+'">'+esc(id)+'</div>').join('');const more=ids.length>limit?'<div class="small-note">... '+(ids.length-limit)+' tane daha var</div>':'';return shown+more;}}
-function buildTab(t){{const denom=t.total_sc>0?t.total_sc:1;const pct=Number((t.matched/denom*100).toFixed(1));const q=qualityText(pct);const name=labelName(t);return '<div class="summary-bar"><div class="scard"><div class="slabel">GTFS planinda</div><div class="sval" style="color:#3b82f6">'+t.total_gtfs+'</div></div><div class="scard"><div class="slabel">Kart verisinde</div><div class="sval" style="color:#f97316">'+t.total_sc+'</div></div><div class="scard"><div class="slabel">Eslesen</div><div class="sval" style="color:#22c55e">'+t.matched+'</div></div><div class="scard"><div class="slabel">Eslesme orani</div><div class="sval">'+pct+'%</div><div class="pctbar"><div class="pctfill" style="width:'+Math.min(pct,100)+'%"></div></div></div></div><div class="plain-box '+q[0]+'"><b>Basit yorum:</b> '+q[1]+'</div><input class="search" placeholder="Bu sekmedeki ID listelerinde ara..." oninput="filterIds(this.value,this.parentElement)"><div class="plain-box info"><b>Nasil okunur?</b> Yesil liste iyi haber: iki sistemde de ayni ID var. Turuncu liste sahada gorulmus ama GTFS planinda bulunamamis IDleri gosterir. Mavi liste planda var ama bu kart verisinde hic gorulmemis IDleri gosterir.</div><div class="cols"><div class="col-box"><div class="col-title" style="color:#22c55e">Eslesen '+name+' IDleri ('+t.both.length+')</div><div class="col-help">Iki tarafta da var. Analiz icin guvenli kabul edilir.</div><div class="id-list">'+list(t.both,'#22c55e')+'</div></div><div class="col-box"><div class="col-title" style="color:#f97316">Kartta var, GTFS planinda yok ('+t.only_sc.length+')</div><div class="col-help">Sahada kullanilmis ama planda bulunamamis. Kod farki, eski ID, yanlis eslestirme veya eksik GTFS olabilir.</div><div class="id-list">'+list(t.only_sc,'#f97316')+'</div></div><div class="col-box"><div class="col-title" style="color:#3b82f6">GTFS planinda var, kartta yok ('+t.only_gtfs.length+')</div><div class="col-help">Planda var ama bu kart verisinde gorulmemis. Sefer calismamis olabilir, tarih farkli olabilir veya kart verisinde eksik olabilir.</div><div class="id-list">'+list(t.only_gtfs,'#3b82f6')+'</div></div></div>';}}
+function buildTab(t){{if(t.mode==='time_match'){{const total=(t.matched||0)+(t.card_only||0)+(t.gtfs_only||0);const mp=timePct(t.matched,total);const cp=timePct(t.card_only,total);const gp=Number((100-mp-cp).toFixed(1));return '<div class="summary-bar"><div class="scard"><div class="slabel">Eslesenler</div><div class="sval" style="color:#22c55e">'+t.matched+'</div><div class="small-note">%'+mp+'</div></div><div class="scard"><div class="slabel">Kartta var GTFS yok</div><div class="sval" style="color:#f97316">'+t.card_only+'</div><div class="small-note">%'+cp+'</div></div><div class="scard"><div class="slabel">GTFS var kartta yok</div><div class="sval" style="color:#3b82f6">'+t.gtfs_only+'</div><div class="small-note">%'+gp+'</div></div></div><div class="plain-box info"><b>Bu sekme ID kesisimi degil.</b> Seferler route_id + servis tarihi + baslangic saati ile, hafta ici/hafta sonu calendar aktivasyonu dikkate alinarak ±30 dk pencerede 1e1 eslestirilir.</div><input class="search" placeholder="Bu sekmedeki listelerde ara..." oninput="filterIds(this.value,this.parentElement)"><div class="cols"><div class="col-box"><div class="col-title" style="color:#22c55e">Eslesen seferler ('+t.both.length+')</div><div class="col-help">Kart tripi ve aktif GTFS tripi baslangic saatine gore eslesti.</div><div class="id-list">'+list(t.both,'#22c55e')+'</div></div><div class="col-box"><div class="col-title" style="color:#f97316">Kartta var, GTFS planinda yok ('+t.only_sc.length+')</div><div class="col-help">Sahada gorulen trip icin ±30 dk icinde aktif GTFS karsiligi bulunamadi.</div><div class="id-list">'+list(t.only_sc,'#f97316')+'</div></div><div class="col-box"><div class="col-title" style="color:#3b82f6">GTFS planinda var, kartta yok ('+t.only_gtfs.length+')</div><div class="col-help">O servis tarihinde aktif plan tripi var ama kart verisinde eslesen trip yok.</div><div class="id-list">'+list(t.only_gtfs,'#3b82f6')+'</div></div></div>';}}const denom=t.total_sc>0?t.total_sc:1;const pct=Number((t.matched/denom*100).toFixed(1));const q=qualityText(pct);const name=labelName(t);return '<div class="summary-bar"><div class="scard"><div class="slabel">GTFS planinda</div><div class="sval" style="color:#3b82f6">'+t.total_gtfs+'</div></div><div class="scard"><div class="slabel">Kart verisinde</div><div class="sval" style="color:#f97316">'+t.total_sc+'</div></div><div class="scard"><div class="slabel">Eslesen</div><div class="sval" style="color:#22c55e">'+t.matched+'</div></div><div class="scard"><div class="slabel">Eslesme orani</div><div class="sval">'+pct+'%</div><div class="pctbar"><div class="pctfill" style="width:'+Math.min(pct,100)+'%"></div></div></div></div><div class="plain-box '+q[0]+'"><b>Basit yorum:</b> '+q[1]+'</div><input class="search" placeholder="Bu sekmedeki ID listelerinde ara..." oninput="filterIds(this.value,this.parentElement)"><div class="plain-box info"><b>Nasil okunur?</b> Yesil liste iyi haber: iki sistemde de ayni ID var. Turuncu liste sahada gorulmus ama GTFS planinda bulunamamis IDleri gosterir. Mavi liste planda var ama bu kart verisinde hic gorulmemis IDleri gosterir.</div><div class="cols"><div class="col-box"><div class="col-title" style="color:#22c55e">Eslesen '+name+' IDleri ('+t.both.length+')</div><div class="col-help">Iki tarafta da var. Analiz icin guvenli kabul edilir.</div><div class="id-list">'+list(t.both,'#22c55e')+'</div></div><div class="col-box"><div class="col-title" style="color:#f97316">Kartta var, GTFS planinda yok ('+t.only_sc.length+')</div><div class="col-help">Sahada kullanilmis ama planda bulunamamis. Kod farki, eski ID, yanlis eslestirme veya eksik GTFS olabilir.</div><div class="id-list">'+list(t.only_sc,'#f97316')+'</div></div><div class="col-box"><div class="col-title" style="color:#3b82f6">GTFS planinda var, kartta yok ('+t.only_gtfs.length+')</div><div class="col-help">Planda var ama bu kart verisinde gorulmemis. Sefer calismamis olabilir, tarih farkli olabilir veya kart verisinde eksik olabilir.</div><div class="id-list">'+list(t.only_gtfs,'#3b82f6')+'</div></div></div>';}}
 function filterIds(q,root){{q=q.toLowerCase().trim();root.querySelectorAll('.id-item').forEach(el=>{{el.style.display=!q||el.textContent.toLowerCase().includes(q)?'':'none';}});}}
 function switchTab(idx){{document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',i===idx));document.querySelectorAll('.tab-content').forEach((t,i)=>t.classList.toggle('active',i===idx));}}
 const tabsEl=document.getElementById('tabs');const contentsEl=document.getElementById('contents');

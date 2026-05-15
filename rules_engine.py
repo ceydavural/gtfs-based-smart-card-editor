@@ -117,6 +117,104 @@ def _time_secs(v) -> Optional[int]:
     h, m, s = map(int, str(v).strip().split(":"))
     return h*3600 + m*60 + s
 
+def _parse_time_of_day(v) -> Optional[int]:
+    text = str(v or "").strip()
+    if not text:
+        return None
+    direct = _time_secs(text)
+    if direct is not None:
+        return direct
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%d.%m.%Y %H:%M:%S",
+                "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M", "%d.%m.%Y %H:%M"):
+        try:
+            dt = datetime.strptime(text, fmt)
+            return dt.hour * 3600 + dt.minute * 60 + dt.second
+        except ValueError:
+            pass
+    match = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", text)
+    if match:
+        h = int(match.group(1))
+        m = int(match.group(2))
+        s = int(match.group(3) or 0)
+        if h >= 0 and 0 <= m < 60 and 0 <= s < 60:
+            return h * 3600 + m * 60 + s
+    return None
+
+def _fmt_hhmmss(seconds: int) -> str:
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+def _parse_service_date(v) -> str:
+    text = str(v or "").strip()
+    if not text:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d.%m.%Y", "%Y%m%d",
+                "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%d.%m.%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    match = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if match:
+        return match.group(0)
+    match = re.search(r"(\d{2})[./](\d{2})[./](\d{4})", text)
+    if match:
+        return f"{match.group(3)}-{match.group(2)}-{match.group(1)}"
+    return ""
+
+def _gtfs_date_to_iso(v) -> str:
+    text = str(v or "").strip()
+    if not text:
+        return ""
+    try:
+        return datetime.strptime(text, "%Y%m%d").strftime("%Y-%m-%d")
+    except ValueError:
+        return _parse_service_date(text)
+
+def _active_service_ids_by_date(ctx: RuleContext, service_dates: list[str]) -> dict[str, set[str]]:
+    active: dict[str, set[str]] = {date: set() for date in service_dates}
+    calendar_rows = ctx.rows("calendar.txt")
+    date_rows = ctx.rows("calendar_dates.txt")
+    weekday_names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+    for date in service_dates:
+        try:
+            dt = datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            continue
+        ymd = dt.strftime("%Y%m%d")
+        weekday_col = weekday_names[dt.weekday()]
+        for row in calendar_rows:
+            sid = str(row.get("service_id", "")).strip()
+            start = str(row.get("start_date", "")).strip()
+            end = str(row.get("end_date", "")).strip()
+            if sid and start <= ymd <= end and str(row.get(weekday_col, "")).strip() == "1":
+                active[date].add(sid)
+
+    for row in date_rows:
+        sid = str(row.get("service_id", "")).strip()
+        date = _gtfs_date_to_iso(row.get("date", ""))
+        exception_type = str(row.get("exception_type", "")).strip()
+        if not sid or date not in active:
+            continue
+        if exception_type == "1":
+            active[date].add(sid)
+        elif exception_type == "2":
+            active[date].discard(sid)
+
+    if not calendar_rows and not date_rows:
+        all_services = {
+            str(row.get("service_id", "")).strip()
+            for row in ctx.rows("trips.txt")
+            if str(row.get("service_id", "")).strip()
+        }
+        for date in active:
+            active[date] = set(all_services)
+
+    return active
+
 def _is_valid_color(v): return bool(re.fullmatch(r"[0-9A-Fa-f]{6}", str(v).strip()))
 def _is_valid_url(v):   return str(v).strip().startswith(("http://","https://"))
 def _is_valid_email(v): return bool(re.fullmatch(r"[^@]+@[^@]+\.[^@]+", str(v).strip()))
@@ -527,13 +625,14 @@ def run_smartcard_checks(ctx: RuleContext) -> list[Issue]:
         return issues
 
     # ── SC-01: stop_id ──────────────────────────────────────────────────────
-    orphan_stops = ctx.smartcard_stop_ids - ctx.stop_ids
+    smartcard_stop_ids = {sid for sid in ctx.smartcard_stop_ids if str(sid).strip().lower() not in {"", "0", "0.0", "nan", "none", "null", "-"}}
+    orphan_stops = smartcard_stop_ids - ctx.stop_ids
     for sid in sorted(orphan_stops):
         issues.append(_err(G, "stops.txt", "SMARTCARD_STOP_NOT_IN_GTFS",
             f"Akıllı kart stop_id '{sid}' GTFS'de tanımlı değil.", eid=sid))
 
-    unused_stops = ctx.stop_ids - ctx.smartcard_stop_ids
-    if unused_stops and ctx.smartcard_stop_ids:
+    unused_stops = ctx.stop_ids - smartcard_stop_ids
+    if unused_stops and smartcard_stop_ids:
         sample = ", ".join(sorted(unused_stops)[:5])
         extra  = "..." if len(unused_stops) > 5 else ""
         issues.append(_info(G, "stops.txt", "GTFS_STOPS_NOT_IN_SMARTCARD",
@@ -554,39 +653,12 @@ def run_smartcard_checks(ctx: RuleContext) -> list[Issue]:
             f"{len(unused_routes)} hat GTFS'de var ama akıllı kart verisinde görünmüyor. "
             f"Örnekler: {sample}{extra}"))
 
-    # ── SC-03: trip_id ──────────────────────────────────────────────────────
-    if ctx.smartcard_trip_ids:
-        orphan_trips = ctx.smartcard_trip_ids - ctx.trip_ids
-        for tid in sorted(orphan_trips):
-            issues.append(_err(G, "trips.txt", "SMARTCARD_TRIP_NOT_IN_GTFS",
-                f"Akıllı kart trip_id '{tid}' GTFS trips.txt'de tanımlı değil.", eid=tid))
-
-        unused_trips = ctx.trip_ids - ctx.smartcard_trip_ids
-        if unused_trips:
-            sample = ", ".join(sorted(unused_trips)[:5])
-            extra  = "..." if len(unused_trips) > 5 else ""
-            issues.append(_info(G, "trips.txt", "GTFS_TRIPS_NOT_IN_SMARTCARD",
-                f"{len(unused_trips)} sefer GTFS'de var ama akıllı kart verisinde görünmüyor. "
-                f"Örnekler: {sample}{extra}"))
-
-        trip_to_route: dict[str, str] = {
-            r.get("trip_id","").strip(): r.get("route_id","").strip()
-            for r in ctx.rows("trips.txt")
-        }
-        sc_trip_route: dict[str, str] = {}
-        for row in ctx.smartcard_rows:
-            tid = str(row.get("trip_id", row.get("sefer_id", ""))).strip()
-            rid = str(row.get("route_id", row.get("hat_id", ""))).strip()
-            if tid and rid:
-                sc_trip_route[tid] = rid
-
-        for tid, sc_rid in sc_trip_route.items():
-            gtfs_rid = trip_to_route.get(tid)
-            if gtfs_rid and sc_rid and gtfs_rid != sc_rid:
-                issues.append(_err(G, "trips.txt", "SMARTCARD_TRIP_ROUTE_MISMATCH",
-                    f"trip_id '{tid}': akıllı kartta route='{sc_rid}', "
-                    f"GTFS'de route='{gtfs_rid}' — uyuşmazlık.",
-                    eid=tid))
+    # ── SC-03: trip başlangıç zamanı eşleştirmesi ───────────────────────────
+    if ctx.smartcard_rows:
+        issues.extend(_check_trip_time_alignment(ctx, G))
+    elif ctx.smartcard_trip_ids:
+        issues.append(_info(G, "trips.txt", "SMARTCARD_TRIP_TIME_MATCH_SKIPPED",
+            "Trip eşleştirmesi trip_id metnine göre yapılmadı. Zaman bazlı eşleştirme için raw smartcard satırları gerekir."))
 
     # ── SC-04: Akıllı kart kendi içinde tutarlılık ──────────────────────────
     if ctx.smartcard_rows:
@@ -619,6 +691,267 @@ def run_smartcard_checks(ctx: RuleContext) -> list[Issue]:
     # ── SC-06: "unknown" / boş route_id oranı  ← YENİ ──────────────────────
     if ctx.smartcard_rows:
         issues.extend(_check_unknown_route_ids(ctx, G))
+
+    return issues
+
+
+def _first_existing(row: dict, *names: str) -> str:
+    for name in names:
+        if name in row:
+            return str(row.get(name, "")).strip()
+    return ""
+
+
+def _pct(part: int, total: int) -> float:
+    return (part / total * 100.0) if total else 0.0
+
+
+def build_trip_time_alignment(ctx: RuleContext, window_seconds: int = 30 * 60) -> dict:
+    trip_to_route = {
+        str(row.get("trip_id", "")).strip(): str(row.get("route_id", "")).strip()
+        for row in ctx.rows("trips.txt")
+        if str(row.get("trip_id", "")).strip()
+    }
+    trip_to_service = {
+        str(row.get("trip_id", "")).strip(): str(row.get("service_id", "")).strip()
+        for row in ctx.rows("trips.txt")
+        if str(row.get("trip_id", "")).strip()
+    }
+    trip_to_direction = {
+        str(row.get("trip_id", "")).strip(): str(row.get("direction_id", "")).strip()
+        for row in ctx.rows("trips.txt")
+        if str(row.get("trip_id", "")).strip()
+    }
+
+    gtfs_starts: dict[str, dict] = {}
+    for row in ctx.rows("stop_times.txt"):
+        tid = str(row.get("trip_id", "")).strip()
+        rid = trip_to_route.get(tid, "")
+        secs = _parse_time_of_day(row.get("departure_time", ""))
+        if not tid or not rid or secs is None:
+            continue
+        seq = row.get("stop_sequence", "")
+        try:
+            seq_key = int(float(str(seq).strip()))
+        except Exception:
+            seq_key = 10**9
+        prev = gtfs_starts.get(tid)
+        if prev is None or (seq_key, secs) < (prev["seq"], prev["start_secs"]):
+            gtfs_starts[tid] = {
+                "trip_id": tid,
+                "route_id": rid,
+                "direction_id": trip_to_direction.get(tid, ""),
+                "service_id": trip_to_service.get(tid, ""),
+                "start_secs": secs,
+                "seq": seq_key,
+            }
+
+    sc_starts: dict[tuple[str, str], dict] = {}
+    for row in ctx.smartcard_rows:
+        tid = _first_existing(row, "trip_id", "tripId", "sefer_id", "Yolculuk ID")
+        rid = _first_existing(row, "route_id", "hat_id", "routeid", "route_no", "Hat")
+        ts = _first_existing(row, "timestamp", "datetime", "time", "zaman", "saat", "boarding_time", "Sefer Zamanı", "Tarih")
+        service_date = _parse_service_date(_first_existing(row, "service_date", "date", "Tarih", "timestamp", "datetime", "Sefer Zamanı"))
+        secs = _parse_time_of_day(ts)
+        if not tid or not rid or secs is None:
+            continue
+        key = (service_date, tid)
+        prev = sc_starts.get(key)
+        if prev is None or secs < prev["start_secs"]:
+            sc_starts[key] = {
+                "trip_id": tid,
+                "route_id": rid,
+                "direction_id": _first_existing(row, "direction_id", "Yön"),
+                "service_date": service_date,
+                "start_secs": secs,
+                "vehicle_plate": _first_existing(row, "vehicle_plate", "plate", "plaka", "Term. Adı"),
+            }
+
+    if not gtfs_starts or not sc_starts:
+        return {
+            "gtfs_starts": gtfs_starts,
+            "sc_starts": sc_starts,
+            "matched": [],
+            "unmatched_sc": list(sc_starts.values()),
+            "unmatched_gtfs": [],
+            "rows": [],
+            "by_route": [],
+            "skipped": True,
+        }
+
+    service_dates = sorted({item["service_date"] for item in sc_starts.values() if item["service_date"]}) or [""]
+    active_services = _active_service_ids_by_date(ctx, service_dates)
+    gtfs_by_date_route: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for service_date in service_dates:
+        active_for_date = active_services.get(service_date, set())
+        for item in gtfs_starts.values():
+            if item.get("service_id") and active_for_date and item["service_id"] not in active_for_date:
+                continue
+            gtfs_by_date_route[(service_date, item["route_id"])].append({**item, "service_date": service_date})
+    for items in gtfs_by_date_route.values():
+        items.sort(key=lambda item: item["start_secs"])
+
+    used_gtfs: set[str] = set()
+    matched: list[tuple[dict, dict, int]] = []
+    unmatched_sc: list[dict] = []
+
+    for sc in sorted(sc_starts.values(), key=lambda item: (item["service_date"], item["route_id"], item["start_secs"], item["trip_id"])):
+        route_gtfs = [
+            item for item in gtfs_by_date_route.get((sc["service_date"], sc["route_id"]), [])
+            if (sc["service_date"], item["trip_id"]) not in used_gtfs
+        ]
+        forward = [
+            item for item in route_gtfs
+            if 0 <= item["start_secs"] - sc["start_secs"] <= window_seconds
+        ]
+        selected = min(forward, key=lambda item: (item["start_secs"] - sc["start_secs"], item["start_secs"]), default=None)
+        if selected is None:
+            backward = [
+                item for item in route_gtfs
+                if 0 <= sc["start_secs"] - item["start_secs"] <= window_seconds
+            ]
+            selected = min(backward, key=lambda item: (sc["start_secs"] - item["start_secs"], -item["start_secs"]), default=None)
+        if selected is None:
+            unmatched_sc.append(sc)
+            continue
+        used_gtfs.add((sc["service_date"], selected["trip_id"]))
+        matched.append((sc, selected, selected["start_secs"] - sc["start_secs"]))
+
+    unmatched_gtfs = [
+        item
+        for items in gtfs_by_date_route.values()
+        for item in items
+        if (item["service_date"], item["trip_id"]) not in used_gtfs
+    ]
+
+    matched_keys = {(sc["service_date"], sc["trip_id"]): (gtfs, delta) for sc, gtfs, delta in matched}
+    detail_rows = []
+    matched_detail_rows = []
+    card_only_rows = []
+    for sc in sorted(sc_starts.values(), key=lambda item: (item["service_date"], item["route_id"], item["start_secs"], item["trip_id"])):
+        matched_pair = matched_keys.get((sc["service_date"], sc["trip_id"]))
+        gtfs = matched_pair[0] if matched_pair else None
+        direction_id = (gtfs or sc).get("direction_id", "")
+        service_date = sc["service_date"]
+        compact_date = service_date.replace("-", "") if service_date else "unknown"
+        row = {
+            "id": f"trip_{compact_date}_{sc['trip_id']}",
+            "tenant_id": "tennant_manulas",
+            "route_id": sc["route_id"],
+            "direction_id": direction_id,
+            "service_date": service_date,
+            "trip_start_time": _fmt_hhmmss(sc["start_secs"]),
+            "max_onboard": "",
+            "dataset_snapshot_id": "",
+            "vehicle_plate": sc.get("vehicle_plate", ""),
+            "match_status": "matched" if gtfs else "unmatched",
+            "gtfs_trip_id": gtfs.get("trip_id", "") if gtfs else "",
+            "gtfs_start_time": _fmt_hhmmss(gtfs["start_secs"]) if gtfs else "",
+        }
+        detail_rows.append(row)
+        if gtfs:
+            matched_detail_rows.append(row)
+        else:
+            card_only_rows.append(row)
+
+    gtfs_only_rows = []
+    for gtfs in sorted(unmatched_gtfs, key=lambda item: (item["service_date"], item["route_id"], item["start_secs"], item["trip_id"])):
+        service_date = gtfs["service_date"]
+        compact_date = service_date.replace("-", "") if service_date else "unknown"
+        row = {
+            "id": f"gtfs_{compact_date}_{gtfs['trip_id']}",
+            "tenant_id": "tennant_manulas",
+            "route_id": gtfs["route_id"],
+            "direction_id": gtfs.get("direction_id", ""),
+            "service_date": service_date,
+            "trip_start_time": _fmt_hhmmss(gtfs["start_secs"]),
+            "max_onboard": "",
+            "dataset_snapshot_id": "",
+            "vehicle_plate": "",
+            "match_status": "gtfs_only",
+            "gtfs_trip_id": gtfs["trip_id"],
+            "gtfs_start_time": _fmt_hhmmss(gtfs["start_secs"]),
+        }
+        detail_rows.append(row)
+        gtfs_only_rows.append(row)
+
+    route_ids = sorted({route_id for _, route_id in gtfs_by_date_route} | {item["route_id"] for item in sc_starts.values()})
+    by_route = []
+    for rid in route_ids:
+        route_sc = [item for item in sc_starts.values() if item["route_id"] == rid]
+        route_matched = [pair for pair in matched if pair[0]["route_id"] == rid]
+        route_gtfs_total = sum(len(items) for (date, route_id), items in gtfs_by_date_route.items() if route_id == rid)
+        route_unmatched_gtfs = len([item for item in unmatched_gtfs if item["route_id"] == rid])
+        by_route.append({
+            "route_id": rid,
+            "sc_total": len(route_sc),
+            "gtfs_total": route_gtfs_total,
+            "matched": len(route_matched),
+            "unmatched_sc": len(route_sc) - len(route_matched),
+            "unmatched_gtfs": route_unmatched_gtfs,
+        })
+
+    return {
+        "gtfs_starts": gtfs_starts,
+        "sc_starts": sc_starts,
+        "matched": matched,
+        "unmatched_sc": unmatched_sc,
+        "unmatched_gtfs": unmatched_gtfs,
+        "rows": detail_rows,
+        "matched_rows": matched_detail_rows,
+        "card_only_rows": card_only_rows,
+        "gtfs_only_rows": gtfs_only_rows,
+        "by_route": by_route,
+        "skipped": False,
+    }
+
+
+def _check_trip_time_alignment(ctx: RuleContext, G: RuleGroup) -> list[Issue]:
+    issues: list[Issue] = []
+    alignment = build_trip_time_alignment(ctx)
+
+    if alignment["skipped"]:
+        issues.append(_info(G, "trips.txt", "SMARTCARD_TRIP_TIME_MATCH_SKIPPED",
+            "Trip zaman eşleştirmesi yapılamadı: GTFS başlangıç saatleri veya kart trip başlangıçları eksik."))
+        return issues
+
+    sc_starts = alignment["sc_starts"]
+    matched = alignment["matched"]
+    unmatched_sc = alignment["unmatched_sc"]
+    unmatched_gtfs = alignment["unmatched_gtfs"]
+    match_count = len(matched)
+    card_only_count = len(unmatched_sc)
+    gtfs_only_count = len(unmatched_gtfs)
+    classified_total = match_count + card_only_count + gtfs_only_count
+    matched_pct = round(_pct(match_count, classified_total), 1)
+    card_only_pct = round(_pct(card_only_count, classified_total), 1)
+    gtfs_only_pct = round(max(0.0, 100.0 - matched_pct - card_only_pct), 1) if classified_total else 0.0
+    sev = "INFO" if not unmatched_sc else "WARNING"
+    issues.append(_issue(sev, G, "trips.txt", "SMARTCARD_TRIP_TIME_MATCH_SUMMARY",
+        "Trip zaman eşleşmesi: "
+        f"Eşleşenler: {match_count} (%{matched_pct:.1f}); "
+        f"Kartta var GTFS'te yok: {card_only_count} (%{card_only_pct:.1f}); "
+        f"GTFS'te var kartta yok: {gtfs_only_count} (%{gtfs_only_pct:.1f}). "
+        "GTFS adayları servis tarihinin hafta içi/hafta sonu ve calendar/calendar_dates aktivasyonuna göre seçildi; eşleştirme hat bazında, ±30 dk pencerede ve 1'e 1 yapıldı."))
+
+    for route in alignment["by_route"]:
+        issues.append(_info(G, "trips.txt", "SMARTCARD_TRIP_TIME_MATCH_BY_ROUTE",
+            f"Hat {route['route_id']}: eşleşen kart trip {route['matched']}/{route['sc_total']} (%{_pct(route['matched'], route['sc_total']):.1f}); "
+            f"kartta olup GTFS'te eşleşmeyen {route['unmatched_sc']}; "
+            f"GTFS'te olup kartta görünmeyen {route['unmatched_gtfs']}/{route['gtfs_total']} (%{_pct(route['unmatched_gtfs'], route['gtfs_total']):.1f}).",
+            eid=route["route_id"]))
+
+    for sc in unmatched_sc[:20]:
+        issues.append(_warn(G, "trips.txt", "SMARTCARD_TRIP_NOT_IN_GTFS",
+            f"Kart trip '{sc['trip_id']}' hat {sc['route_id']} başlangıç {_fmt_hhmmss(sc['start_secs'])}: "
+            "±30 dk içinde eşlenebilir GTFS trip'i bulunamadı.",
+            eid=sc["trip_id"]))
+
+    for gtfs in unmatched_gtfs[:20]:
+        issues.append(_info(G, "trips.txt", "GTFS_TRIP_NOT_IN_SMARTCARD_TIME_MATCH",
+            f"GTFS trip '{gtfs['trip_id']}' hat {gtfs['route_id']} başlangıç {_fmt_hhmmss(gtfs['start_secs'])}: "
+            "kart verisinden eşleşen trip gelmedi.",
+            eid=gtfs["trip_id"]))
 
     return issues
 
@@ -941,6 +1274,7 @@ def run_stat_checks(ctx: RuleContext) -> list[Issue]:
 
 # Bu kural kodları terminal çıktısında anomali olarak ayrı gösterilir
 VALIDATOR_ANOMALY_RULES = {
+    "VAL-00_NO_VEHICLE_COLUMN",
     "VAL-01_EXPIRED_CARD_HIGH",
     "VAL-02_RETAP_RATE_HIGH",
     "VAL-03_MISSING_COORD_HIGH",
@@ -953,19 +1287,19 @@ VALIDATOR_ANOMALY_RULES = {
 
 def run_validator_checks(ctx: RuleContext) -> list[Issue]:
     """
-    Validatör cihazı (kart okuyucu) bazında anomali tespiti.
+    Araç/plaka bazında anomali tespiti.
 
     Kural kodları:
-      VAL-01  Süresi geçmiş kart oranı yüksek validatörler
-      VAL-02  Tekrar okutma oranı yüksek validatörler
-      VAL-03  Eksik koordinat oranı yüksek validatörler
+      VAL-01  Süresi geçmiş kart oranı yüksek araçlar
+      VAL-02  Tekrar okutma oranı yüksek araçlar
+      VAL-03  Eksik koordinat oranı yüksek araçlar
       VAL-04  Çakışan normal biniş tespiti (aynı kart + aynı sefer)
       VAL-05  Ücret alınan abonman anomalisi
       VAL-06  Anormal işlem hacmi (istatistiksel eşik: ort ± 3σ)
-      VAL-07  Validatör risk skoru özeti (0–100)
+      VAL-07  Araç/plaka risk skoru özeti (0–100)
 
     CSV sütun eşlemeleri (esnek arama):
-      validatorNo / validator_no / validatorno / validator_id
+      vehicle_plate / plate / plaka / Term. Adı / Terminal
       transactionType / transaction_type / islem_tipi / islemtipi
       latitude / lat / enlem
       longitude / lon / boylam
@@ -987,7 +1321,7 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
                 return c
         return None
 
-    val_col  = _col("validatorNo", "validator_no", "validatorno", "validator_id", "validatorid")
+    val_col  = _col("vehicle_plate", "plate", "plaka", "Term. Adı", "Terminal")
     txn_col  = _col("transactionType", "transaction_type", "islem_tipi", "islemtipi")
     lat_col  = _col("latitude", "lat", "enlem")
     lon_col  = _col("longitude", "lon", "boylam")
@@ -995,16 +1329,16 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
     trip_col = _col("tripId", "trip_id", "sefer_id", "tripid")
 
     if not val_col:
-        issues.append(_warn(G, "smartcard", "VAL-00_NO_VALIDATOR_COLUMN",
-            "Akıllı kart verisinde validatör kimliği sütunu bulunamadı "
-            "(beklenen: validatorNo, validator_no, validator_id). "
+        issues.append(_warn(G, "smartcard", "VAL-00_NO_VEHICLE_COLUMN",
+            "Akıllı kart verisinde araç/plaka kimliği sütunu bulunamadı "
+            "(beklenen: vehicle_plate, plate, plaka, Term. Adı, Terminal). "
             "VAL-01–VAL-07 kuralları atlanıyor."))
         return issues
 
-    # ── Validatör bazında ham istatistik toplama ──────────────────────────────
+    # ── Araç/plaka bazında ham istatistik toplama ─────────────────────────────
     from collections import defaultdict, Counter
 
-    # Her validatör için sayaçlar
+    # Her araç/plaka için sayaçlar
     v_total:     Counter = Counter()   # toplam işlem
     v_expired:   Counter = Counter()   # süresi geçmiş
     v_retap:     Counter = Counter()   # tekrar okutulan
@@ -1038,8 +1372,8 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
         # Eksik koordinat: boş, "nan", veya gerçekten NaN
         lat_val = str(row.get(lat_col, "")).strip() if lat_col else ""
         lon_val = str(row.get(lon_col, "")).strip() if lon_col else ""
-        if (not lat_val or lat_val.lower() in ("nan", "none", "null", "")) \
-                or (not lon_val or lon_val.lower() in ("nan", "none", "null", "")):
+        if lat_col and lon_col and ((not lat_val or lat_val.lower() in ("nan", "none", "null", ""))
+                or (not lon_val or lon_val.lower() in ("nan", "none", "null", ""))):
             v_no_coord[vid] += 1
 
         # Çakışan normal biniş: aynı kart + aynı trip
@@ -1052,7 +1386,7 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
     if not v_total:
         return issues
 
-    total_validators = len(v_total)
+    total_vehicles = len(v_total)
     all_counts       = list(v_total.values())
     vol_mean = sum(all_counts) / len(all_counts)
     vol_var  = sum((x - vol_mean) ** 2 for x in all_counts) / len(all_counts)
@@ -1060,7 +1394,7 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
     vol_hi_thresh = vol_mean + 3 * vol_std   # aşırı yüksek
     vol_lo_thresh = max(1, vol_mean - 3 * vol_std)  # aşırı düşük
 
-    # Risk puanı birikimi: {validator_id: puan}
+    # Risk puanı birikimi: {vehicle_plate: puan}
     risk_scores: dict[str, int] = defaultdict(int)
 
     # ── VAL-01: Süresi Geçmiş Kart Oranı ─────────────────────────────────────
@@ -1071,13 +1405,13 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
         pct   = exp / total * 100
         if pct >= 25:
             issues.append(_err(G, "smartcard", "VAL-01_EXPIRED_CARD_HIGH",
-                f"Validatör {vid}: {exp}/{total} işlem süresi geçmiş kart "
+                f"Araç/plaka {vid}: {exp}/{total} işlem süresi geçmiş kart "
                 f"(%{pct:.1f}) — KRİTİK eşik aşıldı (>%25).",
                 eid=vid))
             risk_scores[vid] += 30
         elif pct >= 10:
             issues.append(_warn(G, "smartcard", "VAL-01_EXPIRED_CARD_HIGH",
-                f"Validatör {vid}: {exp}/{total} işlem süresi geçmiş kart "
+                f"Araç/plaka {vid}: {exp}/{total} işlem süresi geçmiş kart "
                 f"(%{pct:.1f}) — eşik aşıldı (>%10).",
                 eid=vid))
             risk_scores[vid] += 15
@@ -1090,13 +1424,13 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
         pct  = ret / total * 100
         if pct >= 30:
             issues.append(_err(G, "smartcard", "VAL-02_RETAP_RATE_HIGH",
-                f"Validatör {vid}: {ret}/{total} tekrar okutma "
-                f"(%{pct:.1f}) — KRİTİK (>%30). Cihaz arızalı olabilir.",
+                f"Araç/plaka {vid}: {ret}/{total} tekrar okutma "
+                f"(%{pct:.1f}) — KRİTİK (>%30). Araç/plaka kayıt akışı sorunlu olabilir.",
                 eid=vid))
             risk_scores[vid] += 30
         elif pct >= 15:
             issues.append(_warn(G, "smartcard", "VAL-02_RETAP_RATE_HIGH",
-                f"Validatör {vid}: {ret}/{total} tekrar okutma "
+                f"Araç/plaka {vid}: {ret}/{total} tekrar okutma "
                 f"(%{pct:.1f}) — yüksek (>%15).",
                 eid=vid))
             risk_scores[vid] += 15
@@ -1109,13 +1443,13 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
         pct  = nc / total * 100
         if pct >= 50:
             issues.append(_err(G, "smartcard", "VAL-03_MISSING_COORD_HIGH",
-                f"Validatör {vid}: {nc}/{total} kayıtta koordinat eksik "
+                f"Araç/plaka {vid}: {nc}/{total} kayıtta koordinat eksik "
                 f"(%{pct:.1f}) — KRİTİK (>%50). GPS modülü sorunlu olabilir.",
                 eid=vid))
             risk_scores[vid] += 30
         elif pct >= 20:
             issues.append(_warn(G, "smartcard", "VAL-03_MISSING_COORD_HIGH",
-                f"Validatör {vid}: {nc}/{total} kayıtta koordinat eksik "
+                f"Araç/plaka {vid}: {nc}/{total} kayıtta koordinat eksik "
                 f"(%{pct:.1f}) — yüksek (>%20).",
                 eid=vid))
             risk_scores[vid] += 15
@@ -1128,13 +1462,13 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
         total = v_total[vid]
         if dup_count >= 20:
             issues.append(_err(G, "smartcard", "VAL-04_DUPLICATE_BOARDING",
-                f"Validatör {vid}: {dup_count} çakışan Normal Biniş "
+                f"Araç/plaka {vid}: {dup_count} çakışan Normal Biniş "
                 f"(aynı kart + aynı sefer) — KRİTİK (≥20).",
                 eid=vid))
             risk_scores[vid] += 30
         elif dup_count >= 5:
             issues.append(_warn(G, "smartcard", "VAL-04_DUPLICATE_BOARDING",
-                f"Validatör {vid}: {dup_count} çakışan Normal Biniş "
+                f"Araç/plaka {vid}: {dup_count} çakışan Normal Biniş "
                 f"(aynı kart + aynı sefer) — kontrol gerekli.",
                 eid=vid))
             risk_scores[vid] += 15
@@ -1143,13 +1477,13 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
     for vid, cnt in v_charged_sub.items():
         if cnt >= 5:
             issues.append(_err(G, "smartcard", "VAL-05_CHARGED_SUBSCRIPTION",
-                f"Validatör {vid}: {cnt} 'Ücret Alınan Abonman' işlemi — "
+                f"Araç/plaka {vid}: {cnt} 'Ücret Alınan Abonman' işlemi — "
                 f"KRİTİK (≥5). İndirimli/ücretsiz kart sahiplerinden hatalı ücret alınıyor.",
                 eid=vid))
             risk_scores[vid] += 30
         elif cnt >= 1:
             issues.append(_warn(G, "smartcard", "VAL-05_CHARGED_SUBSCRIPTION",
-                f"Validatör {vid}: {cnt} 'Ücret Alınan Abonman' işlemi — "
+                f"Araç/plaka {vid}: {cnt} 'Ücret Alınan Abonman' işlemi — "
                 f"abonman kart sahibinden ücret tahsil edilmiş.",
                 eid=vid))
             risk_scores[vid] += 15
@@ -1158,15 +1492,15 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
     for vid, cnt in v_total.items():
         if cnt > vol_hi_thresh and vol_std > 0:
             issues.append(_warn(G, "smartcard", "VAL-06_VOLUME_ANOMALY",
-                f"Validatör {vid}: {cnt:,} işlem — istatistiksel üst eşiğin "
+                f"Araç/plaka {vid}: {cnt:,} işlem — istatistiksel üst eşiğin "
                 f"üzerinde (ort={vol_mean:.0f}, eşik={vol_hi_thresh:.0f}).",
                 eid=vid))
             risk_scores[vid] += 10
         elif cnt < vol_lo_thresh and vol_std > 0 and cnt < 10:
             issues.append(_info(G, "smartcard", "VAL-06_VOLUME_ANOMALY",
-                f"Validatör {vid}: {cnt} işlem — aşırı düşük hacim "
+                f"Araç/plaka {vid}: {cnt} işlem — aşırı düşük hacim "
                 f"(ort={vol_mean:.0f}, alt eşik={vol_lo_thresh:.0f}). "
-                f"Cihaz kapanmış veya yeni devreye girmiş olabilir.",
+                f"Araç veri akışı kesilmiş veya yeni devreye girmiş olabilir.",
                 eid=vid))
             risk_scores[vid] += 5
 
@@ -1185,9 +1519,9 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
         top_str = ", ".join(
             f"[{vid}]={score}p" for vid, score in high_risk[:10]
         )
-        more = f" ... ve {len(high_risk) - 10} validatör daha" if len(high_risk) > 10 else ""
+        more = f" ... ve {len(high_risk) - 10} araç/plaka daha" if len(high_risk) > 10 else ""
         issues.append(_warn(G, "smartcard", "VAL-07_RISK_SCORE",
-            f"{len(high_risk)}/{total_validators} validatörde risk skoru ≥30. "
+            f"{len(high_risk)}/{total_vehicles} araç/plakada risk skoru ≥30. "
             f"En yüksekler: {top_str}{more}"))
 
         for vid, score in high_risk[:20]:
@@ -1196,7 +1530,7 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
                 if lo <= score < hi
             )
             issues.append(_issue(sev, G, "smartcard", "VAL-07_RISK_SCORE",
-                f"Validatör {vid} risk skoru: {score}/100 — {sev_label}. "
+                f"Araç/plaka {vid} risk skoru: {score}/100 — {sev_label}. "
                 f"İşlem:{v_total[vid]:,} | "
                 f"SüresiGeçmiş:{v_expired.get(vid,0)} | "
                 f"Tekrar:{v_retap.get(vid,0)} | "
@@ -1205,7 +1539,7 @@ def run_validator_checks(ctx: RuleContext) -> list[Issue]:
                 eid=vid))
     else:
         issues.append(_info(G, "smartcard", "VAL-07_RISK_SCORE",
-            f"Tüm {total_validators} validatörde risk skoru düşük — "
+            f"Tüm {total_vehicles} araç/plakada risk skoru düşük — "
             f"ciddi anomali tespit edilmedi. ✓"))
 
     return issues 
