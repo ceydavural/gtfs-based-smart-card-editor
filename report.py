@@ -7,6 +7,8 @@ report.py — GTFS Doğrulama Raporu Üretici (GENİŞLETİLMİŞ)
 """
 
 from __future__ import annotations
+import csv
+import glob
 import html
 import json
 import os
@@ -20,7 +22,7 @@ GROUP_LABELS = {
     RuleGroup.RELATIONS: "İlişkiler",
     RuleGroup.QUALITY:   "Veri Kalitesi",
     RuleGroup.SMARTCARD: "Akıllı Kart",
-    RuleGroup.VALIDATOR: "Validatör",
+    RuleGroup.VALIDATOR: "Araç / Plaka",
     RuleGroup.OCCUPANCY: "Doluluk",
     RuleGroup.ALIGHTING: "İniş Tahmini",
     RuleGroup.STATS:     "İstatistik",
@@ -31,7 +33,7 @@ GROUP_ICONS = {
     RuleGroup.RELATIONS: "⇌",
     RuleGroup.QUALITY:   "◈",
     RuleGroup.SMARTCARD: "◉",
-    RuleGroup.VALIDATOR: "📡",
+    RuleGroup.VALIDATOR: "🚍",
     RuleGroup.OCCUPANCY: "👥",
     RuleGroup.ALIGHTING: "🚏",
     RuleGroup.STATS:     "∑",
@@ -175,6 +177,60 @@ class ReportBuilder:
             f.write(self._build_html())
         print(f"HTML raporu: {os.path.abspath(path)}")
 
+    def _latest_report_file(self, pattern: str) -> str:
+        paths = glob.glob(os.path.join(self.reports_dir, pattern))
+        return max(paths, key=os.path.getmtime) if paths else ""
+
+    def _annotated_impact_stats(self) -> dict:
+        path = self._latest_report_file("smartcard_raw_annotated*.csv")
+        if not path:
+            return {"available": False}
+
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+
+        def first_value(row: dict, candidates: list[str]) -> str:
+            for col in candidates:
+                value = str(row.get(col, "")).strip()
+                if value:
+                    return value
+            return ""
+
+        def entity_stats(candidates: list[str]) -> dict:
+            entities: dict[str, dict[str, bool]] = {}
+            for row in rows:
+                key = first_value(row, candidates)
+                if not key:
+                    continue
+                codes = row.get("validation_codes", "")
+                state = entities.setdefault(key, {"error": False, "warning": False})
+                state["error"] = state["error"] or "ERROR:" in codes
+                state["warning"] = state["warning"] or "WARNING:" in codes
+            return {
+                "total": len(entities),
+                "error": sum(1 for state in entities.values() if state["error"]),
+                "warning": sum(1 for state in entities.values() if state["warning"]),
+            }
+
+        boarding_total = len(rows)
+        metrics = {
+            "trips": entity_stats(["trip_id", "Yolculuk ID", "tripId", "sefer_id"]),
+            "boardings": {
+                "total": boarding_total,
+                "error": sum(1 for row in rows if "ERROR:" in row.get("validation_codes", "")),
+                "warning": sum(1 for row in rows if "WARNING:" in row.get("validation_codes", "")),
+            },
+            "vehicles": entity_stats(["vehicle_plate", "plate", "plaka", "Term. Adı", "Terminal"]),
+            "cards": entity_stats(["card_id", "masked_card_id", "Masked PAN", "kart_id", "mifareId"]),
+        }
+        html_path = os.path.splitext(path)[0] + ".html"
+        return {
+            "available": True,
+            "csv_href": f"{self.reports_dir}/{os.path.basename(path)}",
+            "html_href": f"{self.reports_dir}/{os.path.basename(html_path)}" if os.path.exists(html_path) else "",
+            "metrics": metrics,
+        }
+
     # ─────────────────────────────────────────────────────────
     # Yardımcı: satır oluştur
     # ─────────────────────────────────────────────────────────
@@ -252,8 +308,8 @@ class ReportBuilder:
         configs = [
             (
                 RuleGroup.VALIDATOR,
-                "Validatör",
-                "Validator cihazları için risk, tekrar okutma, koordinat eksikliği, ücret alınan abonman ve işlem hacmi kontrolleri.",
+                "Araç / Plaka",
+                "Araç plakası bazında tekrar okutma, işlem hacmi, hat/sefer yoğunluğu ve sahadan gelen kayıt tutarlılığı kontrolleri.",
                 "#f97316",
             ),
             (
@@ -362,7 +418,7 @@ class ReportBuilder:
                 <div class="map-header-right">
                     <a href="{self.reports_dir}/{fname}" target="_blank" class="map-ext-link"
                        onclick="event.stopPropagation()" title="Yeni sekmede aç">↗</a>
-                    <span class="map-toggle-arrow">▼</span>
+                    <span class="map-toggle-arrow open">▼</span>
                 </div>
             </div>
             <div class="map-info-box" id="info-{idx}">
@@ -370,10 +426,10 @@ class ReportBuilder:
                 <div class="map-info-text">{long_desc}</div>
                 <button class="map-info-close" onclick="document.getElementById('info-{idx}').style.display='none'">✕</button>
             </div>
-            <div class="map-body" id="map-body-{card_id}" style="display:none">
+            <div class="map-body" id="map-body-{card_id}">
                 <iframe
                     id="{iframe_id}"
-                    src=""
+                    src="{self.reports_dir}/{fname}"
                     data-src="{self.reports_dir}/{fname}"
                     class="map-iframe"
                     loading="lazy"
@@ -397,8 +453,10 @@ class ReportBuilder:
         sc_mismatch_count = sum(1 for i in r.issues if i.group == RuleGroup.SMARTCARD and "NOT_IN_GTFS" in i.rule_id)
 
         # ── Özet kartlar ──────────────────────────────────────────
-        status_txt = "✅ GEÇERLİ" if r.is_valid() else "❌ GEÇERSİZ"
-        status_cls = "valid" if r.is_valid() else "invalid"
+        impact = self._annotated_impact_stats()
+
+        def pct(part: int, total: int) -> str:
+            return f"{(part / total * 100):.1f}%" if total else "0.0%"
 
         def stat_card(label, value, cls="", href=""):
             link_open  = f'<a href="{href}" style="text-decoration:none;color:inherit">' if href else ""
@@ -408,8 +466,28 @@ class ReportBuilder:
                 <div class="value {cls}">{value}</div>
             </div>{link_close}"""
 
-        cards = "".join([
-            stat_card("Durum",          status_txt,          status_cls),
+        def impact_card(label: str, data: dict) -> str:
+            total = data.get("total", 0)
+            err = data.get("error", 0)
+            warn = data.get("warning", 0)
+            return f"""<div class="card impact-card">
+                <div class="label">{label}</div>
+                <div class="impact-total">Toplam: {total:,}</div>
+                <div class="impact-line"><span class="impact-name err">ERROR</span><span>{err:,} ({pct(err, total)})</span></div>
+                <div class="impact-line"><span class="impact-name warn">WARNING</span><span>{warn:,} ({pct(warn, total)})</span></div>
+            </div>"""
+
+        impact_cards = ""
+        if impact.get("available"):
+            metrics = impact["metrics"]
+            impact_cards = "".join([
+                impact_card("Trip Etkisi", metrics["trips"]),
+                impact_card("Basım Etkisi", metrics["boardings"]),
+                impact_card("Araç Etkisi", metrics["vehicles"]),
+                impact_card("Kart Etkisi", metrics["cards"]),
+            ])
+
+        cards = impact_cards + "".join([
             stat_card("Toplam Sorun",   len(r.issues)),
             stat_card("❌ Hata",        len(errors),         "err",  "#section-errors"),
             stat_card("⚠️ Uyarı",       len(warnings),       "warn", "#section-warnings"),
@@ -511,11 +589,48 @@ class ReportBuilder:
             </div>"""
 
         analysis_info_boxes = self._group_info_panels()
+        trip_summary = next((i for i in r.issues if i.rule_id == "SMARTCARD_TRIP_TIME_MATCH_SUMMARY"), None)
+        trip_time_box = ""
+        if trip_summary:
+            msg = trip_summary.message
+            if ": " in msg:
+                msg = msg.split(": ", 1)[1]
+            lines = []
+            for part in msg.split(";")[:3]:
+                line = part.strip()
+                if ". " in line:
+                    line = line.split(". ", 1)[0]
+                lines.append(line.rstrip("."))
+            trip_rows = "".join(f"<li>{html.escape(line)}</li>" for line in lines if line)
+            trip_time_box = f"""
+            <h2>Trip Zaman Eşleşmesi</h2>
+            <div class="trip-match-box">
+                <div class="trip-match-title">Kart trip ↔ GTFS başlangıç saati</div>
+                <ul>{trip_rows}</ul>
+            </div>"""
 
         # ── 3 katlanabilir sorun bölümü ───────────────────────────
         errors_section   = self._collapsible_section("Hatalar",  errors,   "errors",   "#ff7b72", "❌")
         warnings_section = self._collapsible_section("Uyarılar", warnings, "warnings", "#e3b341", "⚠️")
         infos_section    = self._collapsible_section("Bilgiler", infos,    "infos",    "#79c0ff", "ℹ️")
+
+        pure_gtfs_issues = [
+            i for i in r.issues
+            if i.group in {RuleGroup.STRUCTURE, RuleGroup.RELATIONS, RuleGroup.QUALITY}
+        ]
+        smartcard_issues = [
+            i for i in r.issues
+            if i.group in {RuleGroup.SMARTCARD, RuleGroup.VALIDATOR}
+        ]
+        occupancy_output_issues = [
+            i for i in r.issues
+            if i.group in {RuleGroup.OCCUPANCY, RuleGroup.ALIGHTING}
+        ]
+        category_sections = "".join([
+            self._collapsible_section("GTFS Hataları / Pure GTFS Tutarsızlıkları", pure_gtfs_issues, "cat-gtfs", "#79c0ff", "GTFS"),
+            self._collapsible_section("Smartcard Hataları", smartcard_issues, "cat-smartcard", "#f97316", "SC"),
+            self._collapsible_section("Doluluk Çıktı Hataları", occupancy_output_issues, "cat-occupancy", "#22c55e", "OCC"),
+        ])
 
         # ── Harita kartları ───────────────────────────────────────
         available_count = 0
@@ -525,6 +640,16 @@ class ReportBuilder:
             if os.path.exists(fpath):
                 available_count += 1
             map_cards_html += self._map_card(fname, title, short_desc, icon, long_desc, idx)
+        maps_open_note = "<p class='muted-note'>Harita kartları açık gelir; kart içeriği görünmezse başlıktaki ↗ bağlantısıyla çıktıyı yeni sekmede açın.</p>"
+        trip_match_header_link = (
+            f'<a class="header-btn" href="{self.reports_dir}/trip_start_time_match.html" target="_blank">Trip Saat Eşleşmesi</a>'
+            if os.path.exists(os.path.join(self.reports_dir, "trip_start_time_match.html")) else ""
+        )
+        annotated_href = impact.get("html_href") or impact.get("csv_href", "")
+        annotated_header_link = (
+            f'<a class="header-btn" href="{annotated_href}" target="_blank">Etiketli Ham Veri</a>'
+            if annotated_href else ""
+        )
 
         # ──────────────────────────────────────────────────────────
         # HTML
@@ -572,6 +697,16 @@ header h1{{font-size:20px;font-weight:700}}
 .card .value.err{{color:var(--err)}}     .card .value.warn{{color:var(--warn)}}
 .card .value.info{{color:var(--info)}}   .card .value.sc-anomaly{{color:var(--purple)}}
 .card .value.sc-mismatch{{color:var(--orange)}}
+.impact-card{{min-width:230px}}
+.impact-total{{font-size:12px;color:var(--muted);margin:4px 0 8px}}
+.impact-line{{display:flex;justify-content:space-between;gap:10px;font-size:13px;margin:4px 0}}
+.impact-name{{font-weight:700;font-family:var(--mono);font-size:11px}}
+.impact-name.err{{color:var(--err)}} .impact-name.warn{{color:var(--warn)}}
+.trip-match-box{{background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--info);
+       border-radius:8px;padding:16px 18px;margin-bottom:24px}}
+.trip-match-title{{font-size:13px;font-weight:700;color:var(--info);margin-bottom:8px}}
+.trip-match-box ul{{margin:0;padding-left:18px}}
+.trip-match-box li{{margin:4px 0;color:var(--text)}}
 
 /* ── Bölüm başlıkları ── */
 h2{{font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;
@@ -805,6 +940,7 @@ tbody tr:hover{{background:var(--surface2)}}
     color:var(--muted);font-size:13px;
 }}
 
+.muted-note{{color:var(--muted);font-size:12px;margin:6px 0 12px}}
 .hidden{{display:none!important}}
 </style>
 </head>
@@ -819,6 +955,8 @@ tbody tr:hover{{background:var(--surface2)}}
         <a class="header-btn" href="#section-errors">❌ Hatalar</a>
         <a class="header-btn" href="#section-warnings">⚠️ Uyarılar</a>
         <a class="header-btn" href="#section-infos">ℹ️ Bilgiler</a>
+        {trip_match_header_link}
+        {annotated_header_link}
         <a class="header-btn" href="#section-maps">🗺️ Haritalar</a>
     </div>
 </header>
@@ -838,6 +976,8 @@ tbody tr:hover{{background:var(--surface2)}}
     </div>
 
     {analysis_info_boxes}
+
+    {trip_time_box}
 
     <!-- İstatistikler -->
     {f'<h2>İstatistikler</h2><div class="stat-grid">{stat_boxes}</div>' if stat_boxes else ''}
@@ -884,11 +1024,15 @@ tbody tr:hover{{background:var(--surface2)}}
     {warnings_section}
     {infos_section}
 
+    <h2 style="margin-top:32px">Kategori Bazlı Hatalar</h2>
+    {category_sections}
+
     <!-- Haritalar -->
     <div class="map-section-header" id="section-maps">
         <h2 style="margin:0">🗺️ Haritalar &amp; Grafikler</h2>
         <span class="map-count-badge">{available_count} / {len(MAP_DEFINITIONS)} hazır</span>
     </div>
+    {maps_open_note}
     <div class="map-cards-grid">
         {map_cards_html}
     </div>

@@ -16,8 +16,11 @@ pip install -r requirements.txt
 # Sadece GTFS doğrulama
 python main.py path/to/gtfs.zip
 
-# Akıllı kart verisi ile (Faz 1 kuralları için gerekli)
+# Akıllı kart verisi ile (CSV/TSV/Excel; Faz 1 kuralları için gerekli)
 python main.py gtfs.zip --smartcard-data smartcard.csv
+
+# Dosya adında boşluk varsa tırnak kullanın
+python main.py gtfs.zip --smartcard-data "05.05-11.05.2026 biniş verisi.xlsx"
 
 # HTML + JSON rapor üret
 python main.py gtfs.zip \
