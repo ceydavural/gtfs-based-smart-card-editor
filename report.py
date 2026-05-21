@@ -160,10 +160,119 @@ PHASE1_RULES = [
 
 
 class ReportBuilder:
-    def __init__(self, report: ValidationReport, reports_dir: str = "reports", metadata: dict | None = None):
+    def __init__(self, report: ValidationReport, reports_dir: str = "reports", metadata: dict | None = None, ctx=None):
         self.r = report
         self.reports_dir = reports_dir
         self.metadata = metadata or {}
+        self.ctx = ctx                  # RuleContext — drill-down için ham veri kaynağı
+        self._drill_cache: dict[int, dict] = {}   # issue_idx -> {source, rows}
+
+    # ─────────────────────────────────────────────────────────
+    # DRILL-DOWN: bir Issue için ilgili ham satırları çöz
+    # ─────────────────────────────────────────────────────────
+    def _related_rows(self, issue: Issue) -> dict | None:
+        """Issue'nin entity_id ve rule_id'sine göre ham veri satırlarını döner."""
+        if self.ctx is None:
+            return None
+        eid = (str(issue.entity_id).strip() if issue.entity_id else "")
+        rule = (issue.rule_id or "").upper()
+        fname = issue.file or ""
+
+        sc_cols: list[str] = []
+        gtfs_files: list[tuple[str, str]] = []
+
+        # ID tipine göre arama kolonlarını belirle
+        if "TRIP" in rule:
+            sc_cols += ["trip_id", "tripId", "Yolculuk ID", "sefer_id"]
+            gtfs_files.append(("trips.txt", "trip_id"))
+        if "ROUTE" in rule or "HAT" in rule:
+            sc_cols += ["route_id", "routeNo", "hat_id", "Hat"]
+            gtfs_files.append(("routes.txt", "route_id"))
+        if "STOP" in rule:
+            sc_cols += ["stop_id", "Durak ID", "durak_id"]
+            gtfs_files.append(("stops.txt", "stop_id"))
+        if "PLATE" in rule or "PLAKA" in rule or "VEHICLE" in rule or "ARAC" in rule:
+            sc_cols += ["plate", "plaka", "vehicle_plate"]
+        if "CARD" in rule or "KART" in rule or "MIFARE" in rule:
+            sc_cols += ["card_id", "mifareId", "masked_card_id", "Masked PAN", "kart_id"]
+        if "VAL" in rule or "VALIDATOR" in rule:
+            sc_cols += ["validatorNo", "validator_id", "validatorId"]
+        if "SHAPE" in rule:
+            gtfs_files.append(("shapes.txt", "shape_id"))
+        if "TRANSFER" in rule or "AKTARMA" in rule:
+            sc_cols += ["isTransfer", "transfer_id"]
+            gtfs_files.append(("transfers.txt", "from_stop_id"))
+        if "AGENCY" in rule:
+            gtfs_files.append(("agency.txt", "agency_id"))
+
+        # Fallback — kural adından çıkaramadıysak
+        if not sc_cols and not gtfs_files:
+            sc_cols = ["trip_id", "route_id", "stop_id", "plate", "card_id"]
+            for f, c in [("trips.txt", "trip_id"), ("routes.txt", "route_id"),
+                         ("stops.txt", "stop_id")]:
+                gtfs_files.append((f, c))
+
+        # Dosya alanındaki dosyayı kesinlikle dahil et
+        if fname and fname.endswith(".txt") and fname not in [f for f, _ in gtfs_files]:
+            schema_id_col = {
+                "trips.txt": "trip_id", "routes.txt": "route_id",
+                "stops.txt": "stop_id", "stop_times.txt": "trip_id",
+                "calendar.txt": "service_id", "calendar_dates.txt": "service_id",
+                "shapes.txt": "shape_id", "agency.txt": "agency_id",
+                "transfers.txt": "from_stop_id",
+            }.get(fname)
+            if schema_id_col:
+                gtfs_files.append((fname, schema_id_col))
+
+        groups: list[tuple[str, list[dict]]] = []
+
+        # GTFS dosyalarından
+        seen = set()
+        for fn, col in gtfs_files:
+            if (fn, col) in seen:
+                continue
+            seen.add((fn, col))
+            rows_all = self.ctx.files.get(fn, [])
+            if not rows_all:
+                continue
+            if eid:
+                matched = [r for r in rows_all if str(r.get(col, "")).strip() == eid]
+            else:
+                # entity_id yoksa file alanındaki ilk 30 satır
+                matched = rows_all[:30] if fn == fname else []
+            if matched:
+                groups.append((fn, matched[:50]))
+
+        # Akıllı kart satırları
+        if eid and self.ctx.smartcard_rows and sc_cols:
+            matched = []
+            for r in self.ctx.smartcard_rows:
+                for c in sc_cols:
+                    val = r.get(c)
+                    if val is not None and str(val).strip() == eid:
+                        matched.append(r)
+                        break
+            if matched:
+                groups.append(("smartcard", matched[:50]))
+
+        # stop_times.txt için trip_id eşleşmesi (ek bağlam)
+        if "TRIP" in rule and eid and "stop_times.txt" not in [g[0] for g in groups]:
+            st = [r for r in self.ctx.files.get("stop_times.txt", [])
+                  if str(r.get("trip_id", "")).strip() == eid]
+            if st:
+                groups.append(("stop_times.txt", st[:50]))
+
+        if not groups:
+            return None
+
+        return {
+            "entity_id": eid,
+            "rule_id": issue.rule_id,
+            "groups": [
+                {"source": g[0], "rows": g[1], "columns": list(g[1][0].keys()) if g[1] else []}
+                for g in groups
+            ],
+        }
 
     # ── JSON ─────────────────────────────────────────────────
 
@@ -244,6 +353,25 @@ class ReportBuilder:
         col_info  = issue.column    or "–"
         eid_info  = issue.entity_id or "–"
         is_anomaly = "sc-anomaly-row" if issue.rule_id in SMARTCARD_ANOMALY_RULES else ""
+
+        # Drill-down butonu — ham veri varsa göster
+        drill_btn = "–"
+        try:
+            issue_idx = id(issue)
+        except Exception:
+            issue_idx = 0
+        if self.ctx is not None:
+            related = self._drill_cache.get(issue_idx)
+            if related is None:
+                related = self._related_rows(issue)
+                self._drill_cache[issue_idx] = related
+            if related and related.get("groups"):
+                total_rows = sum(len(g["rows"]) for g in related["groups"])
+                drill_btn = (
+                    f'<button class="drill-btn" data-idx="{issue_idx}" '
+                    f'title="Ham veride göster ({total_rows} satır)">🔍 Gör</button>'
+                )
+
         return f"""
         <tr class="{sev_cls}-row {is_anomaly} {extra_class}" data-group="{issue.group.value}" data-sev="{issue.severity.lower()}">
             <td><span class="badge {sev_cls}">{badge_txt}</span></td>
@@ -254,6 +382,7 @@ class ReportBuilder:
             <td class="center">{col_info}</td>
             <td class="center mono small">{eid_info}</td>
             <td class="msg-cell">{issue.message}</td>
+            <td class="center drill-cell">{drill_btn}</td>
         </tr>"""
 
     # ─────────────────────────────────────────────────────────
@@ -275,7 +404,7 @@ class ReportBuilder:
         if has_more:
             toggle_btn = f"""
             <tr class="toggle-row" id="toggle-{sev_key}">
-                <td colspan="8">
+                <td colspan="9">
                     <button class="expand-btn" onclick="toggleSection('{sev_key}', {len(rest)}, this)">
                         <span class="expand-arrow">▼</span>
                         <span class="expand-text">{len(rest)} sonuç daha göster</span>
@@ -294,7 +423,7 @@ class ReportBuilder:
             <thead>
                 <tr>
                     <th>Seviye</th><th>Grup</th><th>Dosya</th><th>Kural ID</th>
-                    <th>Satır</th><th>Kolon</th><th>Entity ID</th><th>Mesaj</th>
+                    <th>Satır</th><th>Kolon</th><th>Entity ID</th><th>Mesaj</th><th>Ham Veri</th>
                 </tr>
             </thead>
             <tbody id="tbody-{sev_key}">
@@ -799,6 +928,12 @@ class ReportBuilder:
             if annotated_href else ""
         )
 
+        # Drill-down JSON payload — _issue_row aramaları sırasında dolan cache'i JSON'a dönüştür
+        drill_payload = {
+            str(k): v for k, v in self._drill_cache.items() if v
+        }
+        drill_json = json.dumps(drill_payload, ensure_ascii=False, default=str)
+
         # ──────────────────────────────────────────────────────────
         # HTML
         # ──────────────────────────────────────────────────────────
@@ -1153,6 +1288,64 @@ tbody tr:hover{{background:var(--surface2)}}
     .exec-two-col{{grid-template-columns:1fr}}
     .bar-label{{width:150px}}
 }}
+
+/* ── Drill-down (Ham veride gör) ─────────────────────── */
+.drill-cell{{white-space:nowrap}}
+.drill-btn{{
+    background:linear-gradient(135deg,#1f6feb,#2ea043);
+    color:#fff;border:none;border-radius:6px;
+    padding:4px 10px;font-size:11px;cursor:pointer;
+    font-weight:600;transition:transform .15s,box-shadow .15s;
+}}
+.drill-btn:hover{{transform:translateY(-1px);box-shadow:0 4px 10px rgba(31,111,235,.4)}}
+.drill-modal{{
+    position:fixed;inset:0;background:rgba(0,0,0,.75);
+    display:flex;align-items:center;justify-content:center;
+    z-index:9999;backdrop-filter:blur(4px);
+}}
+.drill-modal.hidden{{display:none}}
+.drill-modal-card{{
+    background:var(--surface);border:1px solid var(--border);
+    border-radius:12px;width:min(1300px,95vw);max-height:88vh;
+    display:flex;flex-direction:column;overflow:hidden;
+    box-shadow:0 25px 50px -12px rgba(0,0,0,.7);
+}}
+.drill-modal-head{{
+    display:flex;align-items:center;justify-content:space-between;
+    padding:16px 22px;border-bottom:1px solid var(--border);
+    background:var(--surface2);
+}}
+.drill-modal-head h3{{margin:0;font-size:16px;color:var(--text)}}
+.drill-modal-head .drill-sub{{color:var(--muted);font-size:12px;margin-top:3px}}
+.drill-modal-close{{
+    background:none;border:none;color:var(--muted);font-size:24px;
+    cursor:pointer;padding:0 8px;line-height:1;
+}}
+.drill-modal-close:hover{{color:var(--err)}}
+.drill-modal-body{{padding:0;overflow:auto;flex:1}}
+.drill-group{{border-bottom:1px solid var(--border)}}
+.drill-group-head{{
+    padding:10px 22px;background:var(--surface2);
+    font-weight:600;color:var(--info);font-size:13px;
+    position:sticky;top:0;z-index:5;
+    border-bottom:1px solid var(--border);
+}}
+.drill-group-head .drill-count{{
+    background:var(--info);color:#000;padding:2px 8px;
+    border-radius:10px;font-size:11px;margin-left:8px;
+}}
+.drill-table-wrap{{overflow-x:auto;max-height:50vh}}
+.drill-table{{width:100%;border-collapse:collapse;font-size:12px;font-family:'JetBrains Mono',monospace}}
+.drill-table th{{
+    position:sticky;top:0;background:var(--surface2);
+    padding:8px 12px;text-align:left;color:var(--muted);
+    border-bottom:1px solid var(--border);font-size:11px;
+    text-transform:uppercase;white-space:nowrap;
+}}
+.drill-table td{{padding:6px 12px;border-bottom:1px solid var(--border);color:var(--text);white-space:nowrap}}
+.drill-table tr:hover td{{background:rgba(255,255,255,.03)}}
+.drill-table td.match{{background:rgba(46,160,67,.15);font-weight:600;color:var(--green)}}
+.drill-empty{{padding:40px;text-align:center;color:var(--muted)}}
 </style>
 </head>
 <body>
@@ -1420,8 +1613,88 @@ function toggleMapCard(cardId, iframeId, headerEl) {{
         }}
     }}
 }}
+
+// ── Drill-down: Ham Veride Gör ───────────────────────────────
+window.RELATED_ROWS = {drill_json};
+
+function _esc(s) {{
+    return String(s ?? "").replace(/[&<>"']/g, c => ({{
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    }})[c]);
+}}
+
+function openDrill(idx) {{
+    const data = window.RELATED_ROWS[idx];
+    if (!data) {{
+        alert("Bu sorun için ham veri bulunamadı");
+        return;
+    }}
+    const modal = document.getElementById('drill-modal');
+    const titleEl = document.getElementById('drill-title');
+    const subEl = document.getElementById('drill-sub');
+    const bodyEl = document.getElementById('drill-modal-body');
+
+    titleEl.textContent = data.rule_id || 'Ham Veri';
+    subEl.textContent = data.entity_id ? ('Entity ID: ' + data.entity_id) : '';
+
+    let html = '';
+    if (!data.groups || !data.groups.length) {{
+        html = '<div class="drill-empty">Bu sorun için ham veri yok</div>';
+    }} else {{
+        for (const g of data.groups) {{
+            const cols = g.columns || (g.rows.length ? Object.keys(g.rows[0]) : []);
+            const eid = data.entity_id;
+            html += `<div class="drill-group">
+                <div class="drill-group-head">📂 ${{_esc(g.source)}}<span class="drill-count">${{g.rows.length}} satır</span></div>
+                <div class="drill-table-wrap">
+                <table class="drill-table">
+                    <thead><tr>${{cols.map(c => `<th>${{_esc(c)}}</th>`).join('')}}</tr></thead>
+                    <tbody>
+                    ${{g.rows.map(r => `<tr>${{cols.map(c => {{
+                        const v = r[c];
+                        const cls = (eid && String(v ?? '').trim() === eid) ? ' class="match"' : '';
+                        return `<td${{cls}}>${{_esc(v)}}</td>`;
+                    }}).join('')}}</tr>`).join('')}}
+                    </tbody>
+                </table>
+                </div>
+            </div>`;
+        }}
+    }}
+    bodyEl.innerHTML = html;
+    modal.classList.remove('hidden');
+}}
+
+function closeDrill() {{
+    document.getElementById('drill-modal').classList.add('hidden');
+}}
+
+document.addEventListener('click', e => {{
+    const btn = e.target.closest('.drill-btn');
+    if (btn && btn.dataset.idx) {{
+        e.preventDefault();
+        openDrill(btn.dataset.idx);
+    }}
+}});
+document.addEventListener('keydown', e => {{
+    if (e.key === 'Escape') closeDrill();
+}});
 </script>
+
+<!-- ── Drill-down modal ────────────────────────────── -->
+<div id="drill-modal" class="drill-modal hidden" onclick="if(event.target===this)closeDrill()">
+    <div class="drill-modal-card">
+        <div class="drill-modal-head">
+            <div>
+                <h3 id="drill-title">Ham Veri</h3>
+                <div id="drill-sub" class="drill-sub"></div>
+            </div>
+            <button class="drill-modal-close" onclick="closeDrill()">✕</button>
+        </div>
+        <div class="drill-modal-body" id="drill-modal-body"></div>
+    </div>
+</div>
 
 </body>
 </html>
-""" 
+"""

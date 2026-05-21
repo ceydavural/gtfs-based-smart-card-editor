@@ -743,6 +743,7 @@ def main():
             "trip_occupancy": args.trip_occupancy or "Yok",
             "service_date": args.service_date or "",
         },
+        ctx=validator._ctx,   # drill-down "Ham Veride Gör" özelliği için ham veri kaynağı
     )
     if args.html:
         builder.save_html(args.html_out)
