@@ -341,7 +341,7 @@ let severity = 'all';
 function setSeverity(value, btn){
   severity = value;
   document.querySelectorAll('button[data-sev]').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
+  if (btn) btn.classList.add('active');
   applyFilters();
 }
 function applyFilters(){
@@ -352,6 +352,14 @@ function applyFilters(){
     row.style.display = sevOk && textOk ? '' : 'none';
   });
 }
+window.addEventListener('DOMContentLoaded', () => {
+  const params = new URLSearchParams(window.location.search);
+  const q = params.get('q') || '';
+  const sev = params.get('sev') || 'all';
+  if (q) document.getElementById('q').value = q;
+  const btn = document.querySelector(`button[data-sev="${sev}"]`);
+  setSeverity(btn ? sev : 'all', btn || document.querySelector('button[data-sev="all"]'));
+});
 </script>
 </body>
 </html>""")
@@ -387,6 +395,7 @@ def save_annotated_raw_outputs(sc_df: pd.DataFrame | None, occ_rows: list[dict],
         stop_rules = ("STOP", "DURAK", "ALIGHTING")
         route_rules = ("ROUTE", "HAT")
         card_rules = ("CARD", "TAP", "BOARDING", "VALIDATOR", "RETAP")
+        vehicle_rules = ("PLATE", "PLAKA", "VEHICLE")
 
         for issue in issues:
             if issue.group not in {RuleGroup.SMARTCARD, RuleGroup.VALIDATOR, RuleGroup.ALIGHTING}:
@@ -415,9 +424,11 @@ def save_annotated_raw_outputs(sc_df: pd.DataFrame | None, occ_rows: list[dict],
             elif any(token in rid for token in route_rules):
                 cols = ["route_id", "hat_id", "routeid", "route_no", "Hat"]
             elif any(token in rid for token in card_rules):
-                cols = ["card_id", "masked_card_id", "Masked PAN", "kart_id", "mifareId", "validator_id", "validatorNo"]
+                cols = ["card_id", "masked_card_id", "Masked PAN", "kart_id", "mifareId", "validator_id", "validatorNo", "plate", "plaka", "vehicle_id", "vehicle_plate"]
+            elif any(token in rid for token in vehicle_rules):
+                cols = ["plate", "plaka", "vehicle_id", "vehicle_plate", "Terminal", "Term. Adı"]
             else:
-                cols = ["trip_id", "card_id", "stop_id", "route_id", "vehicle_plate", "Terminal", "Term. Adı"]
+                cols = ["trip_id", "card_id", "stop_id", "route_id", "plate", "plaka", "vehicle_id", "vehicle_plate", "Terminal", "Term. Adı"]
             _append_code(codes_by_idx, _matching_indices(sc_df, cols, eid), code)
 
         annotated = sc_df.copy()
@@ -723,7 +734,16 @@ def main():
     save_annotated_raw_outputs(sc_df, occ_rows, report.issues, reports_dir="reports", service_date=args.service_date or "")
 
     # ── 3. Rapor ────────────────────────────────────────────────────────────
-    builder = ReportBuilder(report, reports_dir="reports")
+    builder = ReportBuilder(
+        report,
+        reports_dir="reports",
+        metadata={
+            "gtfs_path": args.path,
+            "smartcard_data": args.smartcard_data or "Yok",
+            "trip_occupancy": args.trip_occupancy or "Yok",
+            "service_date": args.service_date or "",
+        },
+    )
     if args.html:
         builder.save_html(args.html_out)
     if args.json:

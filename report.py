@@ -13,6 +13,7 @@ import html
 import json
 import os
 from collections import Counter
+from urllib.parse import quote
 from validator import ValidationReport
 from rules_engine import Issue, RuleGroup
 
@@ -159,9 +160,10 @@ PHASE1_RULES = [
 
 
 class ReportBuilder:
-    def __init__(self, report: ValidationReport, reports_dir: str = "reports"):
+    def __init__(self, report: ValidationReport, reports_dir: str = "reports", metadata: dict | None = None):
         self.r = report
         self.reports_dir = reports_dir
+        self.metadata = metadata or {}
 
     # ── JSON ─────────────────────────────────────────────────
 
@@ -454,9 +456,20 @@ class ReportBuilder:
 
         # ── Özet kartlar ──────────────────────────────────────────
         impact = self._annotated_impact_stats()
+        annotated_href = impact.get("html_href") or impact.get("csv_href", "")
 
         def pct(part: int, total: int) -> str:
             return f"{(part / total * 100):.1f}%" if total else "0.0%"
+
+        def raw_data_href(severity: str = "", query: str = "") -> str:
+            if not annotated_href:
+                return ""
+            params = []
+            if severity:
+                params.append(f"sev={quote(severity)}")
+            if query:
+                params.append(f"q={quote(query)}")
+            return annotated_href + (("?" + "&".join(params)) if params else "")
 
         def stat_card(label, value, cls="", href=""):
             link_open  = f'<a href="{href}" style="text-decoration:none;color:inherit">' if href else ""
@@ -509,18 +522,33 @@ class ReportBuilder:
             if errors else
             "Rapor üretildi; kritik hata bulunmadı. Uyarılar yine de veri kalitesi açısından gözden geçirilmeli."
         )
+        data_items = [
+            ("GTFS verisi", self.metadata.get("gtfs_path", "Belirtilmedi")),
+            ("Smartcard verisi", self.metadata.get("smartcard_data", "Yok")),
+            ("Doluluk verisi", self.metadata.get("trip_occupancy", "Yok")),
+            ("Tarih", self.metadata.get("service_date") or self.metadata.get("report_date") or "Tüm veri"),
+        ]
+        data_source_cards = "".join(
+            f"""<div class="source-item">
+                <span>{html.escape(label)}</span>
+                <b>{html.escape(str(value))}</b>
+            </div>"""
+            for label, value in data_items
+        )
 
-        def executive_metric(label: str, value: str, detail: str, cls: str = "") -> str:
-            return f"""<div class="exec-metric {cls}">
+        def executive_metric(label: str, value: str, detail: str, cls: str = "", href: str = "") -> str:
+            link_open = f'<a class="exec-metric-link" href="{href}" target="_blank">' if href else ""
+            link_close = "</a>" if href else ""
+            return f"""{link_open}<div class="exec-metric {cls}">
                 <div class="exec-metric-label">{label}</div>
                 <div class="exec-metric-value">{value}</div>
                 <div class="exec-metric-detail">{detail}</div>
-            </div>"""
+            </div>{link_close}"""
 
         executive_metrics = "".join([
-            executive_metric("Önemli hata oranı", important_pct, f"{len(errors):,} hata / {non_info_total:,} hata+uyarı", "danger" if errors else "ok"),
-            executive_metric("Tüm sorunlarda hata", error_pct, f"Toplam {issue_total:,} kaydın {len(errors):,} tanesi", "danger" if errors else "ok"),
-            executive_metric("Uyarı oranı", warning_pct, f"{len(warnings):,} uyarı kaydı", "warn" if warnings else ""),
+            executive_metric("Önemli hata oranı", important_pct, f"{len(errors):,} hata / {non_info_total:,} hata+uyarı", "danger" if errors else "ok", raw_data_href("error")),
+            executive_metric("Tüm sorunlarda hata", error_pct, f"Toplam {issue_total:,} kaydın {len(errors):,} tanesi", "danger" if errors else "ok", raw_data_href("error")),
+            executive_metric("Uyarı oranı", warning_pct, f"{len(warnings):,} uyarı kaydı", "warn" if warnings else "", raw_data_href("warning")),
             executive_metric("Bilgi oranı", info_pct, f"{len(infos):,} bilgilendirme kaydı", "info"),
             executive_metric("SC anomali", f"{sc_anomaly_count:,}", "Akıllı kart anomali kuralı", "purple" if sc_anomaly_count else ""),
             executive_metric("SC uyuşmazlık", f"{sc_mismatch_count:,}", "GTFS ile eşleşmeyen kayıt", "orange" if sc_mismatch_count else ""),
@@ -552,9 +580,14 @@ class ReportBuilder:
         important_rule_rows = ""
         for rule_id, count in Counter(i.rule_id for i in errors).most_common(5):
             sample = next((i for i in errors if i.rule_id == rule_id), None)
+            rule_link = raw_data_href("error", rule_id)
+            rule_cell = (
+                f'<a class="raw-link mono" href="{rule_link}" target="_blank">{html.escape(rule_id)}</a>'
+                if rule_link else html.escape(rule_id)
+            )
             important_rule_rows += f"""
             <tr>
-                <td class="mono">{html.escape(rule_id)}</td>
+                <td>{rule_cell}</td>
                 <td class="num"><span class="badge err">{count}</span></td>
                 <td>{html.escape(sample.message if sample else '')}</td>
             </tr>"""
@@ -567,6 +600,46 @@ class ReportBuilder:
             if impact_summary_cards else
             """<div class="exec-note">Etkilenen basım/trip/araç/kart yüzdeleri için etiketli smartcard ham veri çıktısı bulunamadı.</div>"""
         )
+
+        phase1_issues = [i for i in r.issues if i.rule_id.startswith("P1-")]
+        phase2_issues = [i for i in r.issues if i.rule_id.startswith("P2-")]
+
+        def phase_card(title: str, desc: str, items: list[Issue], accent: str) -> str:
+            sev_counts = Counter(i.severity for i in items)
+            rule_counts = Counter(i.rule_id for i in items)
+            top_rules = "".join(
+                f"""<a class="phase-rule-pill" href="{raw_data_href('', rule_id)}" target="_blank">
+                    <span>{html.escape(rule_id)}</span><b>{count}</b>
+                </a>"""
+                if raw_data_href('', rule_id) else
+                f"""<span class="phase-rule-pill"><span>{html.escape(rule_id)}</span><b>{count}</b></span>"""
+                for rule_id, count in rule_counts.most_common(8)
+            )
+            if not top_rules:
+                top_rules = "<span class='phase-empty'>Bu fazdan bulgu üretilmedi.</span>"
+            return f"""
+            <article class="phase-card" style="border-left-color:{accent}">
+                <div class="phase-card-head">
+                    <div>
+                        <h3>{title}</h3>
+                        <p>{desc}</p>
+                    </div>
+                    <strong>{len(items):,}</strong>
+                </div>
+                <div class="phase-metrics">
+                    <span><b class="err">{sev_counts.get("ERROR", 0):,}</b> Hata</span>
+                    <span><b class="warn">{sev_counts.get("WARNING", 0):,}</b> Uyarı</span>
+                    <span><b class="info">{sev_counts.get("INFO", 0):,}</b> Bilgi</span>
+                </div>
+                <div class="phase-rule-row">{top_rules}</div>
+            </article>"""
+
+        phase_summary_block = f"""
+        <h2>Faz Kuralları</h2>
+        <div class="phase-grid">
+            {phase_card("Faz 1 Kuralları", "Temel akıllı kart, validatör, koordinat, trip ve kolon tutarlılığı kontrolleri.", phase1_issues, "#79c0ff")}
+            {phase_card("Faz 2 Kuralları", "İleri seviye hız, sefer zinciri, plan sapması, ring/overlap ve validatör düzeltme kontrolleri.", phase2_issues, "#a855f7")}
+        </div>"""
 
         # ── Grup nav ──────────────────────────────────────────────
         group_nav = ""
@@ -717,9 +790,12 @@ class ReportBuilder:
             f'<a class="header-btn" href="{self.reports_dir}/trip_start_time_match.html" target="_blank">Trip Saat Eşleşmesi</a>'
             if os.path.exists(os.path.join(self.reports_dir, "trip_start_time_match.html")) else ""
         )
-        annotated_href = impact.get("html_href") or impact.get("csv_href", "")
         annotated_header_link = (
             f'<a class="header-btn" href="{annotated_href}" target="_blank">Etiketli Ham Veri</a>'
+            if annotated_href else ""
+        )
+        raw_error_button = (
+            f'<a class="secondary-action" href="{raw_data_href("error")}" target="_blank">Ham Veride Hataları Aç</a>'
             if annotated_href else ""
         )
 
@@ -785,6 +861,9 @@ header h1{{font-size:20px;font-weight:700}}
 .secondary-action:hover{{background:var(--border)}}
 .exec-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}}
 .exec-metric{{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px;border-left:4px solid var(--border)}}
+.exec-metric-link{{display:block;color:inherit;text-decoration:none}}
+.exec-metric-link .exec-metric{{cursor:pointer;transition:background .15s,border-color .15s}}
+.exec-metric-link:hover .exec-metric{{background:var(--surface2);border-color:#4a5568}}
 .exec-metric.danger{{border-left-color:var(--err)}} .exec-metric.warn{{border-left-color:var(--warn)}}
 .exec-metric.info{{border-left-color:var(--info)}} .exec-metric.ok{{border-left-color:var(--green)}}
 .exec-metric.purple{{border-left-color:var(--purple)}} .exec-metric.orange{{border-left-color:var(--orange)}}
@@ -798,6 +877,17 @@ header h1{{font-size:20px;font-weight:700}}
 .exec-table td:last-child{{font-size:12px;color:var(--muted)}}
 .empty-cell{{text-align:center;color:var(--muted);padding:18px!important}}
 .exec-note{{background:var(--surface);border:1px dashed var(--border);border-radius:8px;padding:14px;color:var(--muted);font-size:13px}}
+.source-strip{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}}
+.source-item{{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 14px;min-width:0}}
+.source-item span{{display:block;font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.8px;margin-bottom:4px}}
+.source-item b{{display:block;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.label-info-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}}
+.label-info{{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:14px;border-left:4px solid var(--border)}}
+.label-info.error{{border-left-color:var(--err)}} .label-info.warning{{border-left-color:var(--warn)}} .label-info.info{{border-left-color:var(--info)}}
+.label-info h3{{font-size:14px;margin-bottom:6px}}
+.label-info p{{font-size:12px;color:var(--muted);line-height:1.55}}
+.raw-link{{color:var(--info);text-decoration:none;font-weight:700}}
+.raw-link:hover{{text-decoration:underline}}
 
 /* ── Özet kartlar ── */
 .cards{{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:28px}}
@@ -1069,8 +1159,8 @@ tbody tr:hover{{background:var(--surface2)}}
 
 <header>
 	    <div>
-	        <h1>🚌 GTFS Doğrulama Raporu</h1>
-	        <p style="color:var(--muted);font-size:12px;margin-top:2px">Otomatik oluşturuldu — gtfs_validator</p>
+	        <h1>🚌 GTFS - Smartcard Raporu</h1>
+	        <p style="color:var(--muted);font-size:12px;margin-top:2px">Otomatik oluşturuldu — gtfs-based-smart-card-editor</p>
 	    </div>
 	    <div style="display:flex;gap:8px;flex-wrap:wrap">
 	        <button class="header-btn" onclick="showReportPage('summary')">Yönetici Özeti</button>
@@ -1089,21 +1179,41 @@ tbody tr:hover{{background:var(--surface2)}}
         <div class="executive-hero">
             <div>
                 <div class="executive-kicker">1. Sayfa · Yönetici Özeti</div>
-                <h2>GTFS doğrulama sonucu: <span class="status-pill {status_cls}">{status_label}</span></h2>
-                <p>{status_text}</p>
-                <div class="exec-actions">
-                    <button class="primary-action" onclick="showReportPage('detail')">2. Sayfaya Geç: Detaylı Rapor</button>
-                    <button class="secondary-action" onclick="showReportPage('detail','#section-errors')">Hataları Aç</button>
-                </div>
+	                <h2>GTFS - Smartcard: <span class="status-pill {status_cls}">{status_label}</span></h2>
+	                <p>{status_text}</p>
+	                <div class="exec-actions">
+	                    <button class="primary-action" onclick="showReportPage('detail')">2. Sayfaya Geç: Detaylı Rapor</button>
+	                    <button class="secondary-action" onclick="showReportPage('detail','#section-errors')">Hataları Aç</button>
+                        {raw_error_button}
+	                </div>
             </div>
             <div class="exec-metric {'danger' if errors else 'ok'}">
                 <div class="exec-metric-label">Toplam sorun</div>
                 <div class="exec-metric-value">{issue_total:,}</div>
                 <div class="exec-metric-detail">Hata {len(errors):,} · Uyarı {len(warnings):,} · Bilgi {len(infos):,}</div>
             </div>
+	        </div>
+
+        <h2>Kullanılan veriler</h2>
+        <div class="source-strip">{data_source_cards}</div>
+
+        <h2>Etiket açıklamaları</h2>
+        <div class="label-info-grid">
+            <div class="label-info error">
+                <h3>❌ HATA / Kritik</h3>
+                <p>Veri eşleşmesini, rapor sonucunu veya işletme kararını doğrudan etkileyebilecek kayıt. Öncelik kırmızı etiketli satırlardadır.</p>
+            </div>
+            <div class="label-info warning">
+                <h3>⚠️ UYARI</h3>
+                <p>Veri kalitesi veya operasyon açısından kontrol edilmesi gereken durum. Raporu durdurmaz ama iyileştirme gerektirebilir.</p>
+            </div>
+            <div class="label-info info">
+                <h3>ℹ️ BİLGİ</h3>
+                <p>Sayım, oran, özet veya bağlam bilgisi. Hata değildir; raporu anlamak için destekleyici metrik sağlar.</p>
+            </div>
         </div>
 
-        <h2>Önemli oranlar</h2>
+	        <h2>Önemli oranlar</h2>
         <div class="exec-grid">{executive_metrics}</div>
 
         {executive_impact_block}

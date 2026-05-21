@@ -1,43 +1,7 @@
-# ─── Veri dosyaları (repoya girmemeli) ─────────────────────────
-*.csv
-*.tsv
-*.zip
-*.parquet
-*.xlsx
-
-# ─── Üretilen raporlar ────────────────────────────────────────
-gtfs_report.html
-gtfs_report.json
-validation_report.csv
-reports/
-*.html
-*.json
-
-# ─── GTFS feed klasörleri ─────────────────────────────────────
-burulas25/
-burulas_2026/
-burulas_2026-april/
-
-# ─── Python ────────────────────────────────────────────────────
 __pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
+*.pyc
 .venv/
 venv/
-env/
-.env
-
-# ─── OS / IDE ─────────────────────────────────────────────────
 .DS_Store
-__MACOSX/
-.idea/
-.vscode/
-*.swp
-*.swo
-
-# ─── Test / Coverage ──────────────────────────────────────────
-.pytest_cache/
-.coverage
-htmlcov/
+*.log
+reports/
