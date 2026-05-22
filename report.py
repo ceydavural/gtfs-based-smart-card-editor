@@ -158,6 +158,14 @@ PHASE1_RULES = [
     ("P1-18", "isTransfer ↔ önceki basım tutarsızlığı",      "Kart"),
 ]
 
+# Faz 3 kuralları (phase3_rules.py'deki tüm P3-* kuralları)
+PHASE3_RULES = [
+    ("P3-01", "Geçiş günü / konfigürasyon kırılması",        "Zaman Serisi"),
+    ("P3-02", "İniş zamanı tüm tahminlerde boş",             "Doluluk / İniş"),
+    ("P3-03", "Cihaz değişimi sonrası kalite kopması",       "Validatör"),
+    ("P3-04", "Aynı plaka dar pencerede iki hatta",          "Araç / Plaka"),
+]
+
 
 class ReportBuilder:
     def __init__(self, report: ValidationReport, reports_dir: str = "reports", metadata: dict | None = None, ctx=None):
@@ -732,6 +740,7 @@ class ReportBuilder:
 
         phase1_issues = [i for i in r.issues if i.rule_id.startswith("P1-")]
         phase2_issues = [i for i in r.issues if i.rule_id.startswith("P2-")]
+        phase3_issues = [i for i in r.issues if i.rule_id.startswith("P3-")]
 
         def phase_card(title: str, desc: str, items: list[Issue], accent: str) -> str:
             sev_counts = Counter(i.severity for i in items)
@@ -768,6 +777,7 @@ class ReportBuilder:
         <div class="phase-grid">
             {phase_card("Faz 1 Kuralları", "Temel akıllı kart, validatör, koordinat, trip ve kolon tutarlılığı kontrolleri.", phase1_issues, "#79c0ff")}
             {phase_card("Faz 2 Kuralları", "İleri seviye hız, sefer zinciri, plan sapması, ring/overlap ve validatör düzeltme kontrolleri.", phase2_issues, "#a855f7")}
+            {phase_card("Faz 3 Kuralları", "Gün bazlı konfigürasyon kırılması, doluluk pipeline tamlığı ve cihaz/plaka değişimi sonrası kopma örüntüleri.", phase3_issues, "#10b981")}
         </div>"""
 
         # ── Grup nav ──────────────────────────────────────────────
@@ -817,6 +827,40 @@ class ReportBuilder:
                 </div>
                 <span class="bar-count">{count}</span>
             </div>"""
+
+        # ── Faz 3 özet tablosu (4 kural — bulgu üretmeyen 0 ile gösterilir) ─────
+        phase3_rows = ""
+        phase3_total_issues = 0
+        phase3_active_count = 0
+        for prefix, title, kategori in PHASE3_RULES:
+            matching = [i for i in r.issues if i.rule_id.startswith(prefix)]
+            count = len(matching)
+            phase3_total_issues += count
+            if count > 0:
+                phase3_active_count += 1
+                err_n  = sum(1 for x in matching if x.severity == "ERROR")
+                warn_n = sum(1 for x in matching if x.severity == "WARNING")
+                info_n = sum(1 for x in matching if x.severity == "INFO")
+                badges = []
+                if err_n:  badges.append(f'<span class="badge err">{err_n} hata</span>')
+                if warn_n: badges.append(f'<span class="badge warn">{warn_n} uyarı</span>')
+                if info_n: badges.append(f'<span class="badge info">{info_n} bilgi</span>')
+                badge_str = " ".join(badges)
+                status_icon = "✅"
+                row_class = "phase3-active"
+            else:
+                badge_str = '<span class="badge" style="background:#30363d;color:#8b949e">0 bulgu</span>'
+                status_icon = "⚪"
+                row_class = "phase3-silent"
+
+            phase3_rows += f"""
+            <tr class="{row_class}">
+                <td class="mono small">{status_icon} {prefix}</td>
+                <td>{html.escape(title)}</td>
+                <td><span class="badge" style="background:#21262d;color:#8b949e">{kategori}</span></td>
+                <td class="num">{count}</td>
+                <td>{badge_str}</td>
+            </tr>"""
 
         # ── Faz 1 özet tablosu (18 kural — bulgu üretmeyen 0 ile gösterilir) ────
         phase1_rows = ""
@@ -1474,6 +1518,25 @@ tbody tr:hover{{background:var(--surface2)}}
             </tr>
         </thead>
         <tbody>{phase1_rows}</tbody>
+    </table>
+
+    <!-- Faz 3 özeti — 4 kural kategori kategori -->
+    <h2>Faz 3 Kural Özeti
+        <span style="font-size:14px;font-weight:normal;color:#8b949e;margin-left:8px">
+            ({phase3_active_count}/{len(PHASE3_RULES)} kural tetiklendi · toplam {phase3_total_issues} bulgu)
+        </span>
+    </h2>
+    <table>
+        <thead>
+            <tr>
+                <th>Kural ID</th>
+                <th>Açıklama</th>
+                <th>Kategori</th>
+                <th>Bulgu</th>
+                <th>Severity Dağılımı</th>
+            </tr>
+        </thead>
+        <tbody>{phase3_rows}</tbody>
     </table>
 
     <!-- Kural sıklığı -->

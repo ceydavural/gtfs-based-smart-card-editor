@@ -24,6 +24,7 @@ from rules_engine import (
 )
 from phase1_rules import run_phase1_checks
 from phase2_rules import run_phase2_checks
+from phase3_rules import run_phase3_checks
 from schemas import GTFS_SCHEMA
 
 
@@ -127,6 +128,7 @@ class GTFSValidator:
         self._report.extend(run_smartcard_checks(self._ctx))
         self._report.extend(run_phase1_checks(self._ctx))
         self._report.extend(run_phase2_checks(self._ctx))
+        self._report.extend(run_phase3_checks(self._ctx))
         self._report.extend(run_validator_checks(self._ctx))
         self._report.extend(run_alighting_checks(self._ctx))
         self._report.extend(run_occupancy_checks(self._ctx))
