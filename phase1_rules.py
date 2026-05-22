@@ -35,6 +35,7 @@ from rules_engine import (
     Issue, RuleContext, RuleGroup,
     _err, _warn, _info,
     _is_float, _is_int, _haversine_km, _time_secs,
+    fast_parse_iso_ts, fast_to_float,
 )
 
 # ──────────────────────────────────────────────────────────────
@@ -87,33 +88,13 @@ def _col(rows: list[dict], *candidates: str) -> Optional[str]:
 
 def _parse_ts(value: str) -> Optional[datetime]:
     """ISO benzeri timestamp parse. Başarısızsa None."""
-    if not value:
+    if value is None:
         return None
-    v = value.strip()
-    for fmt in (
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S.%f",
-        "%Y-%m-%d %H:%M:%S.%f",
-        "%d.%m.%Y %H:%M:%S",
-        "%d/%m/%Y %H:%M:%S",
-    ):
-        try:
-            return datetime.strptime(v[:len(fmt)+6 if "%f" in fmt else len(fmt)+0]
-                                     if len(v) > 19 else v, fmt[:len(v)])
-        except Exception:
-            pass
-    try:
-        return datetime.fromisoformat(v[:19])
-    except Exception:
-        return None
+    return fast_parse_iso_ts(str(value).strip())
 
 
 def _to_float(v) -> Optional[float]:
-    try:
-        return float(str(v).strip())
-    except Exception:
-        return None
+    return fast_to_float(str(v).strip())
 
 
 # ──────────────────────────────────────────────────────────────
@@ -658,9 +639,8 @@ def _p1_sc_trip_duration(rows: list[dict]) -> list[Issue]:
         ts  = str(r.get(ts_col, "")).strip()
         if not tid or not ts:
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
         trip_times[tid].append(dt)
 
@@ -728,11 +708,9 @@ def _p1_sc_trip_id_reuse(rows: list[dict]) -> list[Issue]:
             if p:
                 trip_plates[tid].add(p)
         ts = str(r.get(ts_col, "")).strip()
-        try:
-            dt = datetime.fromisoformat(ts[:19])
+        dt = _parse_ts(ts)
+        if dt:
             trip_times[tid].append(dt)
-        except Exception:
-            pass
 
     multi_plate = [(tid, plates) for tid, plates in trip_plates.items()
                    if len(plates) > 1]
@@ -790,9 +768,8 @@ def _p1_sc_stop_order_backwards(rows: list[dict]) -> list[Issue]:
             order = int(str(r.get(order_col, "")).strip())
         except Exception:
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
         trip_seq[tid].append((dt, order))
 
@@ -1016,9 +993,8 @@ def _p1_transfer_consistency(rows: list[dict]) -> list[Issue]:
         ts   = str(r.get(ts_col, "")).strip()
         if not card or not ts:
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
         by_card[card].append((dt, r))
 

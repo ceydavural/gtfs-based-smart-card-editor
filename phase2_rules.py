@@ -30,6 +30,7 @@ from rules_engine import (
     Issue, RuleContext, RuleGroup,
     _err, _warn, _info, _haversine_km, _time_secs,
     _is_float, _is_int,
+    fast_parse_iso_ts, fast_to_float,
 )
 from phase1_rules import _col  # kolon adı çözücü helper'ı tekrar kullan
 
@@ -86,17 +87,35 @@ DEFAULT_CAPACITY = 100
 def _calc_speed_kmh(lat1, lon1, ts1, lat2, lon2, ts2) -> Optional[float]:
     """İki nokta arasındaki hızı (km/h) hesaplar. Geçersizse None."""
     try:
-        dt1 = datetime.fromisoformat(str(ts1)[:19])
-        dt2 = datetime.fromisoformat(str(ts2)[:19])
+        dt1 = ts1 if isinstance(ts1, datetime) else fast_parse_iso_ts(str(ts1).strip())
+        dt2 = ts2 if isinstance(ts2, datetime) else fast_parse_iso_ts(str(ts2).strip())
+        if not dt1 or not dt2:
+            return None
         secs = abs((dt2 - dt1).total_seconds())
         if secs < SPEED_MIN_TIME_SEC:
             return None
-        dist_km = _haversine_km(float(lat1), float(lon1), float(lat2), float(lon2))
+        la1 = fast_to_float(str(lat1).strip())
+        lo1 = fast_to_float(str(lon1).strip())
+        la2 = fast_to_float(str(lat2).strip())
+        lo2 = fast_to_float(str(lon2).strip())
+        if None in (la1, lo1, la2, lo2):
+            return None
+        dist_km = _haversine_km(la1, lo1, la2, lo2)
         if dist_km < SPEED_MIN_DISTANCE_KM:
             return None
         return (dist_km / secs) * 3600
     except Exception:
         return None
+
+
+def _parse_ts(value) -> Optional[datetime]:
+    if value is None:
+        return None
+    return fast_parse_iso_ts(str(value).strip())
+
+
+def _to_float(value) -> Optional[float]:
+    return fast_to_float(str(value).strip())
 
 
 # ─── P2-01 CARD_IMPOSSIBLE_SPEED ───────────────────────────────────────────────
@@ -119,13 +138,14 @@ def _p2_card_impossible_speed(rows: list[dict]) -> list[Issue]:
         ts   = str(r.get(ts_col, "")).strip()
         lat  = r.get(lat_col, "")
         lon  = r.get(lon_col, "")
-        if not (card and ts and _is_float(lat) and _is_float(lon)):
+        lat_f = _to_float(lat)
+        lon_f = _to_float(lon)
+        if not (card and ts and lat_f is not None and lon_f is not None):
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
-        by_card[card].append((dt, float(lat), float(lon)))
+        by_card[card].append((dt, lat_f, lon_f))
 
     impossible_count = 0
     suspicious_cards: list[tuple] = []
@@ -174,13 +194,14 @@ def _p2_plate_impossible_speed(rows: list[dict]) -> list[Issue]:
         ts  = str(r.get(ts_col, "")).strip()
         lat = r.get(lat_col, "")
         lon = r.get(lon_col, "")
-        if not (p and ts and _is_float(lat) and _is_float(lon)):
+        lat_f = _to_float(lat)
+        lon_f = _to_float(lon)
+        if not (p and ts and lat_f is not None and lon_f is not None):
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
-        by_plate[p].append((dt, float(lat), float(lon)))
+        by_plate[p].append((dt, lat_f, lon_f))
 
     impossible_plates: list[tuple] = []
     for p, items in by_plate.items():
@@ -232,9 +253,8 @@ def _p2_vehicle_trip_chain(rows: list[dict]) -> list[Issue]:
         ts  = str(r.get(ts_col, "")).strip()
         if not (p and tid and ts):
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
         lat = r.get(lat_col, "") if lat_col else ""
         lon = r.get(lon_col, "") if lon_col else ""
@@ -316,9 +336,8 @@ def _p2_schedule_deviation(ctx: RuleContext) -> list[Issue]:
         ts  = str(r.get(ts_col, "")).strip()
         if not (tid and ts):
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
         if tid not in sc_trip_start or dt < sc_trip_start[tid]:
             sc_trip_start[tid] = dt
@@ -378,9 +397,8 @@ def _p2_fake_short_trip(rows: list[dict]) -> list[Issue]:
         ts  = str(r.get(ts_col, "")).strip()
         if not (tid and ts):
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
         trip_data[tid].append(dt)
         if dir_col and tid not in trip_dirs:
@@ -430,13 +448,14 @@ def _p2_direction_inference(rows: list[dict]) -> list[Issue]:
         d   = str(r.get(dir_col, "")).strip()
         lat = r.get(lat_col, "")
         lon = r.get(lon_col, "")
-        if not (tid and ts and _is_float(lat) and _is_float(lon)):
+        lat_f = _to_float(lat)
+        lon_f = _to_float(lon)
+        if not (tid and ts and lat_f is not None and lon_f is not None):
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
-        trip_seq[tid].append((dt, float(lat), float(lon)))
+        trip_seq[tid].append((dt, lat_f, lon_f))
         if d and tid not in trip_dir:
             trip_dir[tid] = d
 
@@ -500,13 +519,14 @@ def _p2_ring_route_detection(rows: list[dict]) -> list[Issue]:
         ts    = str(r.get(ts_col, "")).strip()
         lat   = r.get(lat_col, "")
         lon   = r.get(lon_col, "")
-        if not (route and tid and ts and _is_float(lat) and _is_float(lon)):
+        lat_f = _to_float(lat)
+        lon_f = _to_float(lon)
+        if not (route and tid and ts and lat_f is not None and lon_f is not None):
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
-        route_trips[route][tid].append((dt, float(lat), float(lon)))
+        route_trips[route][tid].append((dt, lat_f, lon_f))
 
     ring_routes: list[tuple] = []
     for route, trips in route_trips.items():
@@ -557,9 +577,8 @@ def _p2_plate_overlap_routes(rows: list[dict]) -> list[Issue]:
         ts    = str(r.get(ts_col, "")).strip()
         if not (p and route and ts):
             continue
-        try:
-            dt = datetime.fromisoformat(ts[:19])
-        except Exception:
+        dt = _parse_ts(ts)
+        if not dt:
             continue
         by_plate[p].append((dt, route))
 

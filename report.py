@@ -158,6 +158,22 @@ PHASE1_RULES = [
     ("P1-18", "isTransfer ↔ önceki basım tutarsızlığı",      "Kart"),
 ]
 
+# Faz 2 kuralları (phase2_rules.py'deki tüm P2-* kuralları)
+PHASE2_RULES = [
+    ("P2-01", "Kart imkansız hız (klonlama/zaman hatası)",   "Kart / Hız"),
+    ("P2-02", "Plaka imkansız konum değişimi",               "Araç / Hız"),
+    ("P2-03", "Araç sefer zinciri kopukluğu / boşluk",       "Sefer Zinciri"),
+    ("P2-04", "Planlı kalkıştan sapma (erken/geç/kritik)",   "Zaman / Plan"),
+    ("P2-05", "Sahte kısa gidiş seferi (validatör reseti)",  "Sefer"),
+    ("P2-06", "Yön etiketi ↔ coğrafi yön uyumsuzluğu",       "Yön"),
+    ("P2-07", "Ring / halka hat tespiti",                    "Hat / Şekil"),
+    ("P2-08", "Aynı plaka aynı anda iki hatta (overlap)",    "Araç / Plaka"),
+    ("P2-09", "Plaka+validatör cihaz değişimi",              "Validatör"),
+    ("P2-10", "Yön düzeltmesi yüksek validatör",             "Validatör"),
+    ("P2-11", "StopId düzeltmesi yüksek validatör",          "Validatör"),
+    ("P2-12", "Araç tipi bazlı kapasite aşımı",              "Doluluk"),
+]
+
 # Faz 3 kuralları (phase3_rules.py'deki tüm P3-* kuralları)
 PHASE3_RULES = [
     ("P3-01", "Geçiş günü / konfigürasyon kırılması",        "Zaman Serisi"),
@@ -738,9 +754,25 @@ class ReportBuilder:
             """<div class="exec-note">Etkilenen basım/trip/araç/kart yüzdeleri için etiketli smartcard ham veri çıktısı bulunamadı.</div>"""
         )
 
-        phase1_issues = [i for i in r.issues if i.rule_id.startswith("P1-")]
-        phase2_issues = [i for i in r.issues if i.rule_id.startswith("P2-")]
-        phase3_issues = [i for i in r.issues if i.rule_id.startswith("P3-")]
+        phase1_issues: list[Issue] = []
+        phase2_issues: list[Issue] = []
+        phase3_issues: list[Issue] = []
+        phase_rule_severity: dict[str, Counter] = {
+            prefix: Counter()
+            for prefix, _title, _category in (PHASE1_RULES + PHASE2_RULES + PHASE3_RULES)
+        }
+        for issue in r.issues:
+            rid = issue.rule_id or ""
+            if rid.startswith("P1-"):
+                phase1_issues.append(issue)
+            elif rid.startswith("P2-"):
+                phase2_issues.append(issue)
+            elif rid.startswith("P3-"):
+                phase3_issues.append(issue)
+
+            prefix = rid[:5]
+            if prefix in phase_rule_severity:
+                phase_rule_severity[prefix][issue.severity] += 1
 
         def phase_card(title: str, desc: str, items: list[Issue], accent: str) -> str:
             sev_counts = Counter(i.severity for i in items)
@@ -828,75 +860,45 @@ class ReportBuilder:
                 <span class="bar-count">{count}</span>
             </div>"""
 
-        # ── Faz 3 özet tablosu (4 kural — bulgu üretmeyen 0 ile gösterilir) ─────
-        phase3_rows = ""
-        phase3_total_issues = 0
-        phase3_active_count = 0
-        for prefix, title, kategori in PHASE3_RULES:
-            matching = [i for i in r.issues if i.rule_id.startswith(prefix)]
-            count = len(matching)
-            phase3_total_issues += count
-            if count > 0:
-                phase3_active_count += 1
-                err_n  = sum(1 for x in matching if x.severity == "ERROR")
-                warn_n = sum(1 for x in matching if x.severity == "WARNING")
-                info_n = sum(1 for x in matching if x.severity == "INFO")
-                badges = []
-                if err_n:  badges.append(f'<span class="badge err">{err_n} hata</span>')
-                if warn_n: badges.append(f'<span class="badge warn">{warn_n} uyarı</span>')
-                if info_n: badges.append(f'<span class="badge info">{info_n} bilgi</span>')
-                badge_str = " ".join(badges)
-                status_icon = "✅"
-                row_class = "phase3-active"
-            else:
-                badge_str = '<span class="badge" style="background:#30363d;color:#8b949e">0 bulgu</span>'
-                status_icon = "⚪"
-                row_class = "phase3-silent"
+        def phase_table_rows(rules: list[tuple[str, str, str]], css_prefix: str) -> tuple[str, int, int]:
+            rows_html = ""
+            total_issues = 0
+            active_count = 0
+            for prefix, title, kategori in rules:
+                sev_counts = phase_rule_severity[prefix]
+                count = sum(sev_counts.values())
+                total_issues += count
+                if count > 0:
+                    active_count += 1
+                    badges = []
+                    err_n = sev_counts.get("ERROR", 0)
+                    warn_n = sev_counts.get("WARNING", 0)
+                    info_n = sev_counts.get("INFO", 0)
+                    if err_n:  badges.append(f'<span class="badge err">{err_n} hata</span>')
+                    if warn_n: badges.append(f'<span class="badge warn">{warn_n} uyarı</span>')
+                    if info_n: badges.append(f'<span class="badge info">{info_n} bilgi</span>')
+                    badge_str = " ".join(badges)
+                    status_icon = "✅"
+                    row_class = f"{css_prefix}-active"
+                else:
+                    badge_str = '<span class="badge" style="background:#30363d;color:#8b949e">0 bulgu</span>'
+                    status_icon = "⚪"
+                    row_class = f"{css_prefix}-silent"
 
-            phase3_rows += f"""
-            <tr class="{row_class}">
-                <td class="mono small">{status_icon} {prefix}</td>
-                <td>{html.escape(title)}</td>
-                <td><span class="badge" style="background:#21262d;color:#8b949e">{kategori}</span></td>
-                <td class="num">{count}</td>
-                <td>{badge_str}</td>
-            </tr>"""
+                rows_html += f"""
+                <tr class="{row_class}">
+                    <td class="mono small">{status_icon} {prefix}</td>
+                    <td>{html.escape(title)}</td>
+                    <td><span class="badge" style="background:#21262d;color:#8b949e">{kategori}</span></td>
+                    <td class="num">{count}</td>
+                    <td>{badge_str}</td>
+                </tr>"""
+            return rows_html, total_issues, active_count
 
-        # ── Faz 1 özet tablosu (18 kural — bulgu üretmeyen 0 ile gösterilir) ────
-        phase1_rows = ""
-        phase1_total_issues = 0
-        phase1_active_count = 0
-        for prefix, title, kategori in PHASE1_RULES:
-            # Bu prefix'le başlayan tüm issue'ları say (P1-11_TOO_SHORT, P1-11_TOO_LONG vb. toplanır)
-            matching = [i for i in r.issues if i.rule_id.startswith(prefix)]
-            count = len(matching)
-            phase1_total_issues += count
-            if count > 0:
-                phase1_active_count += 1
-                # Severity dağılımı
-                err_n  = sum(1 for x in matching if x.severity == "ERROR")
-                warn_n = sum(1 for x in matching if x.severity == "WARNING")
-                info_n = sum(1 for x in matching if x.severity == "INFO")
-                badges = []
-                if err_n:  badges.append(f'<span class="badge err">{err_n} hata</span>')
-                if warn_n: badges.append(f'<span class="badge warn">{warn_n} uyarı</span>')
-                if info_n: badges.append(f'<span class="badge info">{info_n} bilgi</span>')
-                badge_str = " ".join(badges)
-                status_icon = "✅"
-                row_class = "phase1-active"
-            else:
-                badge_str = '<span class="badge" style="background:#30363d;color:#8b949e">0 bulgu</span>'
-                status_icon = "⚪"
-                row_class = "phase1-silent"
-
-            phase1_rows += f"""
-            <tr class="{row_class}">
-                <td class="mono small">{status_icon} {prefix}</td>
-                <td>{html.escape(title)}</td>
-                <td><span class="badge" style="background:#21262d;color:#8b949e">{kategori}</span></td>
-                <td class="num">{count}</td>
-                <td>{badge_str}</td>
-            </tr>"""
+        # ── Faz özet tabloları — bulgu üretmeyen kurallar 0 ile gösterilir ─────
+        phase1_rows, phase1_total_issues, phase1_active_count = phase_table_rows(PHASE1_RULES, "phase1")
+        phase2_rows, phase2_total_issues, phase2_active_count = phase_table_rows(PHASE2_RULES, "phase2")
+        phase3_rows, phase3_total_issues, phase3_active_count = phase_table_rows(PHASE3_RULES, "phase3")
 
         # ── İstatistik kutuları ───────────────────────────────────
         stat_boxes = ""
@@ -1518,6 +1520,25 @@ tbody tr:hover{{background:var(--surface2)}}
             </tr>
         </thead>
         <tbody>{phase1_rows}</tbody>
+    </table>
+
+    <!-- Faz 2 özeti — 12 kural kategori kategori -->
+    <h2>Faz 2 Kural Özeti
+        <span style="font-size:14px;font-weight:normal;color:#8b949e;margin-left:8px">
+            ({phase2_active_count}/{len(PHASE2_RULES)} kural tetiklendi · toplam {phase2_total_issues} bulgu)
+        </span>
+    </h2>
+    <table>
+        <thead>
+            <tr>
+                <th>Kural ID</th>
+                <th>Açıklama</th>
+                <th>Kategori</th>
+                <th>Bulgu</th>
+                <th>Severity Dağılımı</th>
+            </tr>
+        </thead>
+        <tbody>{phase2_rows}</tbody>
     </table>
 
     <!-- Faz 3 özeti — 4 kural kategori kategori -->

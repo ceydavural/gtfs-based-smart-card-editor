@@ -23,6 +23,7 @@ from rules_engine import (
     Issue, RuleContext, RuleGroup,
     _err, _warn, _info,
     _is_float,
+    fast_parse_iso_ts, fast_to_float,
 )
 from phase1_rules import _col
 
@@ -55,25 +56,11 @@ def _parse_ts(value) -> Optional[datetime]:
     """ISO benzeri timestamp parse. Başarısızsa None."""
     if value is None:
         return None
-    text = str(value).strip()
-    if not text:
-        return None
-    for fmt in (
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S.%f",
-        "%Y-%m-%d %H:%M:%S.%f",
-        "%d.%m.%Y %H:%M:%S",
-        "%d/%m/%Y %H:%M:%S",
-    ):
-        try:
-            return datetime.strptime(text[:26], fmt)
-        except Exception:
-            pass
-    try:
-        return datetime.fromisoformat(text[:19])
-    except Exception:
-        return None
+    return fast_parse_iso_ts(str(value).strip())
+
+
+def _to_float(value) -> Optional[float]:
+    return fast_to_float(str(value).strip())
 
 
 def _median(xs: list[float]) -> Optional[float]:
@@ -288,12 +275,10 @@ def _p3_post_validator_change_degradation(rows: list[dict]) -> list[Issue]:
         lat = r.get(lat_col, "") if lat_col else ""
         lon = r.get(lon_col, "") if lon_col else ""
         coord_ok = False
-        if _is_float(lat) and _is_float(lon):
-            try:
-                la, lo = float(lat), float(lon)
-                coord_ok = not (la == 0.0 and lo == 0.0)
-            except Exception:
-                coord_ok = False
+        la = _to_float(lat)
+        lo = _to_float(lon)
+        if la is not None and lo is not None:
+            coord_ok = not (la == 0.0 and lo == 0.0)
 
         if dir_col:
             d_raw = str(r.get(dir_col, "")).strip().upper()
